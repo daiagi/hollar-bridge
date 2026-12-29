@@ -1,0 +1,18 @@
+{
+  "name": "hollar-bridge",
+  "description": "Unofficial tool to move HOLLAR between Polkadot Asset Hub and Hydration, and swap it",
+  "license": "MIT",
+  "private": true,
+  "repository": "github:daiagi/hollar-bridge",
+  "type": "module",
+  "scripts": {
+    "start": "vite --open",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@polkadot/api": "^17.0.2"
+  },
+  "devDependencies": {
+    "vite": "^8.4.6"
+  }
+}

@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="/icons/HOLLAR.svg">
+<meta name="description" content="Unofficial open-source tool to move HOLLAR between Polkadot Asset Hub and Hydration, and swap it.">
+<title>HOLLAR bridge (unofficial)</title>
+<style>
+  :root { color-scheme: light dark; --bg: light-dark(#eef1ec, #121513); --card: light-dark(#fff, #1c211e); --well: light-dark(#f4f6f2, #252b27);
+    --line: light-dark(#dbe1d8, #39413b); --text: light-dark(#18201b, #e8ece9); --dim: light-dark(#5c6860, #9eaaa2);
+    --accent: light-dark(#17694a, #59c598); --on-accent: light-dark(#fff, #0f1f18); --soft: light-dark(#dcebe2, #23392f); --bad: light-dark(#b3261e, #ff8f86); --warn: light-dark(#8a5300, #f0b45b); }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, sans-serif; font-variant-numeric: tabular-nums; }
+  main { max-width: 512px; margin: 0 auto; padding: 24px 16px 56px; }
+  button, input { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 0; background: none; padding: 0; }
+  button:disabled { cursor: not-allowed; }
+  a { color: var(--accent); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .dim { color: var(--dim); font-size: 13px; }
+  .bad { color: var(--bad); }
+  .warn { color: var(--warn); }
+  h1 { font-size: 18px; margin: 0; white-space: nowrap; }
+  .tag { display: inline-block; margin-left: 4px; padding: 2px 8px; border: 1px solid currentColor; border-radius: 999px; color: var(--warn); font-size: 12px; font-weight: 600; vertical-align: 2px; }
+  footer { margin-top: 24px; padding: 0 4px; }
+  footer p { margin: 0 0 8px; }
+  #account { min-width: 0; font-size: 14px; }
+  h2 { font-size: 15px; margin: 0 0 8px; }
+  .pill { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 4px 14px; background: var(--card); border: 1px solid var(--line); border-radius: 999px; }
+  .pill:not(:disabled):hover { border-color: var(--accent); }
+  #account span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .menu::after { content: ''; width: 7px; height: 7px; margin: -4px 2px 0 2px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); flex: none; }
+
+  #tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 24px 0 12px; }
+  #tabs button { text-align: left; border-top: 3px solid var(--line); padding: 8px 0 4px; color: var(--dim); font-size: 13px; }
+  #tabs b { display: block; font-size: 15px; font-weight: 600; color: var(--text); }
+  #tabs .done, #tabs [aria-current] { border-color: var(--accent); }
+  #tabs [aria-current] b { color: var(--accent); }
+
+  .card { background: var(--card); border-radius: 20px; padding: 8px; box-shadow: 0 1px 2px #0000000f, 0 8px 24px #0000000d; }
+  .well { background: var(--well); border-radius: 14px; padding: 14px 16px; }
+  .well .row + .row { margin-top: 4px; min-height: 44px; }
+  .value { flex: 1; min-width: 0; width: 100%; font-size: 32px; font-weight: 500; line-height: 1.25; border: 0; background: none; padding: 0; overflow: hidden; }
+  .value.long { font-size: 22px; }
+  .value.longer { font-size: 16px; }
+  .value::placeholder, .value.empty { color: var(--dim); opacity: .6; }
+  input.value:focus { outline: none; }
+  .well:has(input.value:focus-visible) { box-shadow: inset 0 0 0 2px var(--accent); }
+  .value.stale { opacity: .5; }
+  .coin { font-weight: 600; padding-left: 6px; flex: none; }
+  .max { background: var(--soft); color: var(--accent); font-size: 12px; font-weight: 600; border-radius: 999px; padding: 4px 10px; margin-left: 6px; }
+  .max:disabled { opacity: .5; }
+  .arrow { width: 36px; height: 36px; margin: -16px auto; position: relative; z-index: 1; background: var(--well); border: 4px solid var(--card); border-radius: 12px; display: grid; place-items: center; }
+  .logo { position: relative; width: 30px; height: 30px; flex: none; }
+  .logo img { width: 100%; height: 100%; border-radius: 50%; object-fit: contain; display: block; }
+  .logo img + img { position: absolute; right: -4px; bottom: -3px; width: 16px; height: 16px; background: var(--card); border: 1.5px solid var(--card); }
+  #info { padding: 12px 16px 4px; }
+  #info summary { cursor: pointer; font-size: 13px; color: var(--dim); display: flex; justify-content: space-between; gap: 12px; list-style: none; }
+  #info summary::-webkit-details-marker { display: none; }
+  #info summary span:last-child { display: flex; align-items: center; gap: 6px; }
+  #info[open] .menu::after { transform: rotate(225deg); margin-top: 4px; }
+  #message { margin: 0; padding: 8px 16px 0; font-size: 14px; overflow-wrap: anywhere; }
+  #message:empty { display: none; }
+  #slippage-row { padding-top: 10px; font-size: 14px; }
+  #slippage { width: 90px; padding: 6px 10px; text-align: right; background: var(--well); border: 1px solid var(--line); border-radius: 8px; }
+  #go { display: block; width: 100%; min-height: 54px; margin-top: 12px; padding: 8px 16px; border-radius: 14px; background: var(--accent); color: var(--on-accent); font-size: 17px; font-weight: 600; }
+  #go:disabled { background: var(--well); color: var(--dim); }
+
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th { text-align: left; font-weight: 400; color: var(--dim); padding: 6px 16px 6px 0; vertical-align: top; white-space: nowrap; }
+  td { padding: 6px 0; overflow-wrap: anywhere; text-align: right; }
+  .panel { margin-top: 16px; padding: 16px 20px; }
+  .panel > summary { cursor: pointer; font-weight: 600; }
+  #balances thead th:not(:first-child) { text-align: right; padding-right: 0; }
+  #balances tbody th { color: var(--text); }
+  #balances img { width: 20px; height: 20px; border-radius: 50%; object-fit: contain; vertical-align: -5px; margin-right: 6px; }
+  #balances label { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+
+  #activity ul { list-style: none; margin: 0; padding: 0; }
+  #activity li { padding: 10px 0; border-top: 1px solid var(--line); }
+  #activity li:first-child { border: 0; padding-top: 0; }
+  #activity li > .row { align-items: baseline; }
+  .stages { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin: 10px 0 0; padding: 0; list-style: none; font-size: 13px; color: var(--dim); }
+  #activity .stages li { border-top: 3px solid var(--line); padding: 6px 0 0; }
+  #activity .stages .past { border-color: var(--accent); color: var(--text); }
+  #activity .stages .now { border-color: var(--accent); color: var(--accent); font-weight: 600; animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .5; } }
+  @media (prefers-reduced-motion: reduce) { #activity .stages .now { animation: none; } }
+
+  dialog { width: min(400px, calc(100vw - 32px)); max-height: 80vh; padding: 16px 8px 8px; border: 0; border-radius: 20px; background: var(--card); color: var(--text); box-shadow: 0 16px 60px #0006; }
+  dialog::backdrop { background: #0007; }
+  dialog h2 { padding: 0 12px; }
+  dialog button { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; padding: 8px 12px; border-radius: 12px; text-align: left; }
+  dialog button:hover, dialog button:focus-visible { background: var(--well); outline-offset: -2px; }
+  dialog button span:last-child:not(:only-child) { margin-left: auto; }
+</style>
+</head>
+<body>
+<main>
+  <header class="row">
+    <h1>HOLLAR bridge <span class="tag">Unofficial</span></h1>
+    <button id="account" class="pill menu" hidden><span></span></button>
+  </header>
+  <nav id="tabs" aria-label="Steps"></nav>
+  <div class="card">
+    <div class="well">
+      <div class="row dim">
+        <label for="amount" id="from-label"></label>
+        <span><span id="from-balance"></span><button id="max" class="max" type="button">Max</button></span>
+      </div>
+      <div class="row"><input id="amount" class="value" inputmode="decimal" autocomplete="off" placeholder="0"><span id="from-coin"></span></div>
+      <div id="from-chain" class="dim"></div>
+    </div>
+    <div class="arrow" aria-hidden="true">↓</div>
+    <div class="well">
+      <div class="row dim"><span id="to-label"></span><span id="to-balance"></span></div>
+      <div class="row"><output id="receive" class="value" for="amount"></output><span id="to-coin"></span></div>
+      <div id="to-chain" class="dim"></div>
+    </div>
+    <details id="info">
+      <summary><span id="rate"></span><span><span id="fee"></span><span class="menu">Details</span></span></summary>
+      <label id="slippage-row" class="row"><span class="dim">Max slippage %</span><input id="slippage" inputmode="decimal" autocomplete="off" placeholder="Auto"></label>
+      <table id="details"></table>
+    </details>
+    <p id="message" role="status"></p>
+    <button id="go"></button>
+  </div>
+  <section id="activity" class="card panel" hidden>
+    <h2>Activity</h2>
+    <ul></ul>
+  </section>
+  <details id="balances" class="card panel" hidden>
+    <summary>All balances</summary>
+    <table>
+      <thead><tr><th>Coin</th><th><img src="/icons/ah.svg" alt="">Asset Hub</th><th><img src="/icons/hy.svg" alt="">Hydration</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <label class="dim"><input id="small" type="checkbox"> Show small and empty balances</label>
+  </details>
+  <footer class="dim">
+    <p>Independent open-source tool. Not made, reviewed or endorsed by Hydration, Polkadot or any coin issuer. It moves real funds, so check every transaction in your wallet. Use at your own risk.</p>
+    <p><a href="https://github.com/daiagi/hollar-bridge" target="_blank" rel="noreferrer">Source code</a> · <a href="https://app.hydration.net" target="_blank" rel="noreferrer">Official Hydration app</a></p>
+  </footer>
+</main>
+<dialog><h2></h2><div></div></dialog>
+<script type="module" src="./main.js"></script>
+</body>
+</html>

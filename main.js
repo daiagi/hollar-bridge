@@ -1,0 +1,423 @@
+import { ASSETS, CHAINS, balances, connect, quote, submit, waitForArrival } from './bridge.js';
+
+const $ = (selector, root = document) => root.querySelector(selector);
+const el = (tag, props, ...children) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+};
+
+const SWAPPABLE = Object.keys(ASSETS).filter((symbol) => symbol !== 'HOLLAR');
+// `coin` is the one the user picks: what a swap buys, or what a transfer sends.
+const STEPS = [
+  { title: 'Bridge', from: 'ah', to: 'hy', coin: 'HOLLAR', choices: ['HOLLAR'] },
+  { title: 'Swap', from: 'hy', to: 'hy', coin: 'USDT', choices: SWAPPABLE },
+  { title: 'Send back', from: 'hy', to: 'ah', coin: 'USDT', choices: ['HOLLAR', ...SWAPPABLE] },
+].map((step) => ({ ...step, isSwap: step.from === step.to, amount: '', done: false }));
+const inputOf = (s) => (s.isSwap ? 'HOLLAR' : s.coin);
+const STAGES = ['Approve in wallet', 'Into a block', 'Arrival'];
+
+let step = STEPS[0];
+let ready = false; // connected to both chains
+let account; // { address, name, wallet, signer }
+let held; // { ah, hy }: symbol to balance
+let quoted = {}; // { q } or { error } or { loading }
+let failure = ''; // why the last transaction or wallet request failed
+let approving; // the transaction waiting for the wallet; not saved, because nothing was sent yet
+let activity = JSON.parse(localStorage.getItem('activity') ?? '[]');
+
+function format(value, decimals) {
+  const digits = value.toString().padStart(decimals + 1, '0');
+  const fraction = digits.slice(-decimals).replace(/0+$/, '');
+  return digits.slice(0, -decimals) + (fraction && `.${fraction}`);
+}
+// Cut, never rounded up: 4 decimals from 1 upwards, 4 significant digits below 1.
+function short(value, decimals) {
+  const [whole, fraction = ''] = format(value, decimals).split('.');
+  const digits = whole === '0' ? fraction.search(/[1-9]/) + 4 : 4;
+  const cut = fraction.slice(0, digits).replace(/0+$/, '');
+  return BigInt(whole).toLocaleString('en-US') + (cut && `.${cut}`);
+}
+const show = (value, symbol) => `${short(value, ASSETS[symbol].decimals)} ${symbol}`;
+const exact = (value, symbol) => `${format(value, ASSETS[symbol].decimals)} ${symbol}`;
+
+/** The typed amount, or undefined when it is not a usable number. */
+function parse(text, symbol) {
+  const { decimals } = ASSETS[symbol];
+  const [, whole, fraction = ''] = text.trim().match(/^(\d+)(?:\.(\d*))?$/) ?? [];
+  if (!whole || fraction.length > decimals) return undefined;
+  return BigInt(whole + fraction.padEnd(decimals, '0')) || undefined;
+}
+
+// Asset Hub and Hydration both use the Polkadot address format; wallets often hand out the generic one.
+const polkadotAddress = (address) => CHAINS.ah.api.createType('AccountId32', address).toString();
+const brief = (address) => `${address.slice(0, 6)}…${address.slice(-6)}`;
+
+const icon = (name) => el('img', { src: `/icons/${name}.${name === 'wstETH' ? 'png' : 'svg'}`, alt: '' });
+const logo = (symbol, chain) => el('span', { className: 'logo' }, icon(symbol), icon(chain));
+
+function fillTable(table, rows) {
+  table.replaceChildren(...rows.map(([head, ...cells]) =>
+    el('tr', {}, el('th', {}, ...[head].flat()), ...cells.map((cell) => el('td', {}, cell)))));
+}
+
+/** Shows a menu and resolves to the chosen value, or undefined when it is closed. */
+function pick(title, options) {
+  const dialog = $('dialog');
+  return new Promise((resolve) => {
+    let chosen;
+    $('h2', dialog).textContent = title;
+    $('div', dialog).replaceChildren(...options.map(({ value, label, note = '', image }) => el('button', {
+      onclick() {
+        chosen = value;
+        dialog.close();
+      },
+    }, ...(image ? [image] : []), el('span', {}, label), ...(note ? [el('span', { className: 'dim' }, note)] : []))));
+    dialog.onclick = (event) => event.target === dialog && dialog.close();
+    dialog.onclose = () => resolve(chosen);
+    dialog.showModal();
+  });
+}
+
+// ---- Quote
+
+let quoteVersion = 0;
+let quoteTimer;
+function requote(delay = 500) {
+  const version = ++quoteVersion;
+  clearTimeout(quoteTimer);
+  const input = inputOf(step);
+  const amount = parse(step.amount, input);
+  quoted = {};
+  if (account && held && amount && amount <= held[step.from][input] && !pending()) {
+    quoted = { loading: true };
+    quoteTimer = setTimeout(() => runQuote(version, amount), delay);
+  }
+  render();
+}
+
+async function runQuote(version, amount) {
+  const { from, to, isSwap, coin } = step;
+  let result;
+  try {
+    const text = isSwap ? $('#slippage').value.trim() : '';
+    const slippagePct = text ? Number(text) : undefined;
+    if (text && !(slippagePct >= 0 && slippagePct <= 5)) throw new Error('Max slippage must be between 0 and 5%, or empty for the recommended value.');
+    result = { q: await quote({ from, to, input: inputOf(step), output: coin, amount, slippagePct, who: account.address }) };
+  } catch (error) {
+    result = { error: error.message };
+  }
+  if (version !== quoteVersion) return;
+  quoted = result;
+  render();
+  // Prices move, so keep the quote fresh. The old one stays usable until the new one is in.
+  if (result.q) quoteTimer = setTimeout(() => runQuote(version, amount), 30_000);
+}
+
+// ---- Transactions
+
+const pending = () => approving ?? activity.find((tx) => tx.stage < 3 && !tx.error);
+const save = () => localStorage.setItem('activity', JSON.stringify(activity));
+
+async function send() {
+  const { q } = quoted;
+  const sent = step;
+  failure = '';
+  quoteVersion++;
+  clearTimeout(quoteTimer);
+  const title = sent.isSwap ? `Swap ${show(q.amount, q.input)} for ${q.output}` : `Send ${show(q.amount, q.input)} to ${CHAINS[q.to].name}`;
+  let tx = { title, from: q.from, to: q.to, output: q.output, who: q.who, expected: q.expected.toString(), stage: 0 };
+  approving = tx;
+  render();
+  try {
+    await submit(q, account.signer, ({ before, hash }) => {
+      approving = undefined;
+      Object.assign(tx, { before: before.toString(), hash, started: Date.now(), stage: 1 });
+      activity = [tx, ...activity].slice(0, 20);
+      save();
+      render();
+    });
+    tx.stage = 2;
+    save();
+    render();
+  } catch (error) {
+    approving = undefined;
+    if (tx.hash) tx.error = error.message;
+    else failure = error.message;
+    save();
+    await refreshBalances();
+    requote(0);
+    return;
+  }
+  sent.amount = '';
+  sent.done = true;
+  await track(tx);
+  const next = STEPS[STEPS.indexOf(sent) + 1];
+  if (tx.received && next && step === sent) {
+    if (!next.isSwap) next.coin = tx.output;
+    next.amount = format(BigInt(tx.received), ASSETS[tx.output].decimals);
+    next.done = false;
+    openStep(next);
+  } else requote(0);
+}
+
+/** Follows a submitted transaction to its arrival, also after a page reload. */
+async function track(tx) {
+  const received = await waitForArrival({ ...tx, before: BigInt(tx.before), expected: BigInt(tx.expected) });
+  if (received) Object.assign(tx, { stage: 3, received: received.toString(), seconds: Math.round((Date.now() - tx.started) / 1000) });
+  else tx.error = `No ${tx.output} seen on ${CHAINS[tx.to].name} within 5 minutes. Check the explorer before you retry.`;
+  save();
+  await refreshBalances();
+}
+
+// ---- Wallet
+
+async function refreshBalances() {
+  if (!account) return;
+  const { address } = account;
+  try {
+    const [ah, hy] = await Promise.all([balances('ah', address), balances('hy', address)]);
+    if (address !== account?.address) return;
+    held = { ah, hy };
+    const back = STEPS[2];
+    if (hy[back.coin] < ASSETS[back.coin].small) back.coin = back.choices.find((symbol) => hy[symbol] >= ASSETS[symbol].small) ?? back.coin;
+  } catch (error) {
+    failure = `Could not load balances: ${error.message}`;
+  }
+  render();
+}
+
+async function useWallet(wallet, preferred) {
+  failure = '';
+  try {
+    const { accounts, signer } = await window.injectedWeb3[wallet].enable('HOLLAR bridge');
+    const usable = (await accounts.get()).filter(({ type, address }) => type !== 'ethereum' && !address.startsWith('0x'));
+    if (!usable.length) throw new Error(`${wallet} shared no Polkadot account with this page.`);
+    const chosen = usable.find((a) => a.address === preferred) ?? (usable.length === 1 ? usable[0]
+      : await pick('Choose an account', usable.map((a) => ({ value: a, label: a.name ?? 'Account', note: brief(polkadotAddress(a.address)) }))));
+    if (!chosen) return;
+    account = { address: chosen.address, name: chosen.name ?? 'Account', wallet, signer };
+    localStorage.setItem('wallet', JSON.stringify({ wallet, address: chosen.address }));
+    held = undefined;
+    requote();
+    await refreshBalances();
+    requote(0);
+  } catch (error) {
+    failure = error.message;
+    render();
+  }
+}
+
+async function chooseWallet() {
+  const wallets = Object.keys(window.injectedWeb3 ?? {});
+  const wallet = wallets.length === 1 ? wallets[0] : await pick('Choose a wallet', wallets.map((name) => ({ value: name, label: name })));
+  if (wallet) await useWallet(wallet);
+}
+
+$('#account').onclick = async () => {
+  const action = await pick(account.name, [
+    { value: 'account', label: 'Change account', note: account.wallet },
+    ...(Object.keys(window.injectedWeb3).length > 1 ? [{ value: 'wallet', label: 'Change wallet' }] : []),
+    { value: 'disconnect', label: 'Disconnect' },
+  ]);
+  if (action === 'account') await useWallet(account.wallet);
+  if (action === 'wallet') await chooseWallet();
+  if (action === 'disconnect') {
+    account = held = undefined;
+    localStorage.removeItem('wallet');
+    requote();
+  }
+};
+
+// ---- Page
+
+function openStep(next) {
+  step = next;
+  failure = '';
+  $('#amount').value = step.amount;
+  requote(0);
+}
+
+$('#tabs').append(...STEPS.map((s, i) => el('button', { onclick: () => openStep(s) }, el('span', {}, `Step ${i + 1}`), el('b', {}, s.title))));
+$('#amount').oninput = () => {
+  step.amount = $('#amount').value;
+  step.done = false;
+  failure = '';
+  requote();
+};
+$('#slippage').oninput = () => requote();
+$('#small').onchange = renderBalances;
+$('#max').onclick = () => {
+  const input = inputOf(step);
+  $('#amount').value = format(held[step.from][input], ASSETS[input].decimals);
+  $('#amount').oninput();
+};
+
+async function chooseCoin() {
+  // A transfer offers only the coins that are there to send.
+  const options = step.choices.filter((symbol) => step.isSwap || held?.[step.from][symbol] >= ASSETS[symbol].small);
+  const symbol = await pick(step.isSwap ? 'Receive' : 'Send', options.map((value) => ({
+    value, label: value, image: logo(value, step.from), note: held ? short(held[step.from][value], ASSETS[value].decimals) : '',
+  })));
+  if (!symbol || symbol === step.coin) return;
+  step.coin = symbol;
+  if (!step.isSwap) step.amount = $('#amount').value = '';
+  requote(0);
+}
+
+function coinButton(symbol, chain, selectable) {
+  const content = [logo(symbol, chain), symbol];
+  return selectable
+    ? el('button', { className: 'pill coin menu', onclick: chooseCoin, disabled: Boolean(pending()), ariaLabel: `${symbol}, change coin` }, ...content)
+    : el('span', { className: 'pill coin' }, ...content);
+}
+
+function setValue(node, text) {
+  node.classList.toggle('long', text.length > 11 && text.length <= 17);
+  node.classList.toggle('longer', text.length > 17);
+}
+
+/** The one main button always says what is next, or what is missing. */
+function nextAction() {
+  const { q, error, loading } = quoted;
+  const tx = pending();
+  const input = inputOf(step);
+  const wait = (label) => ({ label });
+  if (!ready) return wait('Connecting to the chains');
+  if (tx) return wait(['Approve in your wallet', 'Waiting for a block', `Waiting for ${tx.output} on ${CHAINS[tx.to].name}`][tx.stage]);
+  if (!account) return Object.keys(window.injectedWeb3 ?? {}).length ? { label: 'Connect wallet', run: chooseWallet } : wait('No wallet extension found');
+  if (!held) return failure ? { label: 'Try again', run: () => { failure = ''; render(); return refreshBalances(); } } : wait('Loading balances');
+  if (!step.amount.trim()) return wait('Enter an amount');
+  const amount = parse(step.amount, input);
+  if (!amount) return wait('Enter a valid amount');
+  if (amount > held[step.from][input]) return wait(`Not enough ${input}`);
+  if (loading) return wait('Checking');
+  if (error) return { label: 'Check again', run: () => requote(0) };
+  if (!q) return wait('Checking');
+  return { label: step.isSwap ? `Swap ${show(q.amount, q.input)} for ${q.output}` : `Send ${show(q.amount, q.input)} to ${CHAINS[q.to].name}`, run: send };
+}
+
+function warnings({ swap }) {
+  if (!swap) return '';
+  return [
+    swap.impact > 1 && `Your swap's size moves the price by ${swap.impact.toFixed(2)}%. Smaller swaps get a better rate.`,
+    swap.slippage < swap.recommended && `Slippage is below the recommended ${swap.recommended}%, so the swap is more likely to fail. A failed swap costs only the fee.`,
+    swap.slippage > swap.recommended && `Slippage is above the recommended ${swap.recommended}%, so the swap can go through at a worse price.`,
+  ].filter(Boolean).join(' ');
+}
+
+function render() {
+  const { q, error, loading } = quoted;
+  const { from, to, isSwap, coin } = step;
+  const input = inputOf(step);
+  const busy = Boolean(pending());
+
+  $('#account').hidden = !account;
+  if (account) $('#account span').textContent = `${brief(polkadotAddress(account.address))} · ${account.name}`;
+  $('#account').disabled = busy;
+  STEPS.forEach((s, i) => {
+    const tab = $('#tabs').children[i];
+    tab.classList.toggle('done', s.done);
+    $('span', tab).textContent = s.done ? 'Done ✓' : `Step ${i + 1}`;
+    if (s === step) tab.setAttribute('aria-current', 'step');
+    else tab.removeAttribute('aria-current');
+  });
+
+  $('#from-label').textContent = isSwap ? 'You swap' : 'You send';
+  $('#to-label').textContent = 'You receive';
+  $('#from-coin').replaceChildren(coinButton(input, from, !isSwap && step.choices.length > 1));
+  $('#to-coin').replaceChildren(coinButton(coin, to, isSwap));
+  $('#from-chain').textContent = `on ${CHAINS[from].name}`;
+  for (const [id, chain, symbol] of [['#from-balance', from, input], ['#to-balance', to, coin]]) {
+    $(id).textContent = held ? `Balance ${short(held[chain][symbol], ASSETS[symbol].decimals)}` : '';
+    $(id).title = held ? exact(held[chain][symbol], symbol) : '';
+  }
+  $('#amount').disabled = $('#slippage').disabled = busy;
+  $('#max').disabled = busy || !held;
+  setValue($('#amount'), $('#amount').value);
+
+  const receive = $('#receive');
+  receive.textContent = q ? short(q.expected, ASSETS[q.output].decimals) : loading ? '…' : '0';
+  receive.title = q ? exact(q.expected, q.output) : '';
+  receive.classList.toggle('empty', !q);
+  setValue(receive, receive.textContent);
+  $('#to-chain').textContent = !q ? `on ${CHAINS[to].name}`
+    : q.swap ? `at least ${short(q.swap.minimum, ASSETS[coin].decimals)} · price impact ${q.swap.impact.toFixed(2)}%`
+    : `on ${CHAINS[to].name}, after its arrival fee`;
+
+  $('#info').hidden = !isSwap && !q;
+  $('#slippage-row').hidden = !isSwap;
+  $('#rate').textContent = '';
+  $('#fee').textContent = '';
+  $('#details').replaceChildren();
+  if (q) {
+    const { fee } = CHAINS[from];
+    const cost = `${short(q.fee, fee.decimals)} ${fee.symbol}`;
+    const units = (value, symbol) => Number(format(value, ASSETS[symbol].decimals));
+    if (q.swap) $('#rate').textContent = `1 HOLLAR = ${(units(q.expected, coin) / units(q.amount, input)).toPrecision(6)} ${coin}`;
+    $('#fee').textContent = `Fee ${cost}`;
+    fillTable($('#details'), [
+      ...(q.swap ? [
+        ['Slippage used', `${q.swap.slippage}% (recommended ${q.swap.recommended}%)`],
+        ['Worst recent drop', `${q.swap.drop.toFixed(3)}% in 50 seconds, last 10 minutes`],
+        ['Below the minimum', 'Swap fails, you keep your HOLLAR'],
+        ['Route', q.swap.route.join(', ')],
+      ] : [['Minimum', 'Not enforced for transfers']]),
+      ['You pay', exact(q.amount, input)],
+      ...(q.feeAsset ? [['Fee paid in', `Hydration asset ${q.feeAsset}`]] : []),
+      ['Recipient', polkadotAddress(q.who)],
+    ]);
+  }
+
+  const message = $('#message');
+  message.textContent = failure || error || (q ? warnings(q) : '');
+  message.className = failure || error ? 'bad' : 'warn';
+  const { label, run } = nextAction();
+  Object.assign($('#go'), { textContent: label, disabled: !run, onclick: run });
+  renderActivity();
+  renderBalances();
+}
+
+function renderActivity() {
+  const rows = [...(approving ? [approving] : []), ...activity].slice(0, 6);
+  $('#activity').hidden = !rows.length;
+  $('#activity ul').replaceChildren(...rows.map((tx) => {
+    const link = tx.hash ? el('a', { href: CHAINS[tx.from].explorer + tx.hash, target: '_blank', rel: 'noreferrer' }, 'Explorer') : '';
+    const done = tx.stage === 3;
+    const row = el('li', {},
+      el('div', { className: 'row' }, el('span', {}, tx.title), link),
+      done ? el('div', { className: 'dim' }, `Received ${show(BigInt(tx.received), tx.output)} in ${tx.seconds} s`) : '',
+      tx.error ? el('div', { className: 'bad' }, tx.error) : '');
+    if (!done && !tx.error) {
+      row.append(el('ol', { className: 'stages' }, ...STAGES.map((name, i) =>
+        el('li', { className: i < tx.stage ? 'past' : i === tx.stage ? 'now' : '' }, i < tx.stage ? `${name} ✓` : name))));
+    }
+    return row;
+  }));
+}
+
+function renderBalances() {
+  $('#balances').hidden = !held;
+  if (!held) return;
+  const all = $('#small').checked;
+  fillTable($('#balances tbody'), Object.entries(ASSETS)
+    .filter(([symbol, { small }]) => all || held.ah[symbol] >= small || held.hy[symbol] >= small)
+    .map(([symbol, { decimals, small }]) => [
+      [icon(symbol), symbol],
+      ...[held.ah, held.hy].map((chain) => el('span', { title: exact(chain[symbol], symbol) },
+        all || chain[symbol] >= small ? short(chain[symbol], decimals) : '–')),
+    ]));
+}
+
+render();
+try {
+  await connect();
+  ready = true;
+  const saved = JSON.parse(localStorage.getItem('wallet') ?? 'null');
+  if (saved && window.injectedWeb3?.[saved.wallet]) useWallet(saved.wallet, saved.address);
+  const open = pending();
+  if (open) track(open).then(() => requote(0));
+} catch (error) {
+  failure = `Could not connect: ${error.message}`;
+}
+render();
