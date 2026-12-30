@@ -7,7 +7,7 @@ export const CHAINS = {
     'https://rpc-asset-hub-polkadot.stakeworld.io', 'https://polkadot-asset-hub-rpc.polkadot.io', 'https://asset-hub-polkadot.gatotech.network', 'https://asset-hub-polkadot-rpc.n.dwellir.com',
     'https://rpc-asset-hub-polkadot.helixstreet.io', 'https://rpc-asset-hub-polkadot.luckyfriday.io', 'https://statemint.api.onfinality.io/public',
   ], fee: { symbol: 'DOT', decimals: 10 }, explorer: 'https://assethub-polkadot.subscan.io/extrinsic/' },
-  hy: { name: 'Hydration', para: 2034, urls: ['https://rpc.hydradx.cloud', 'https://hydration-rpc.n.dwellir.com'], fee: { symbol: 'HDX', decimals: 12 }, explorer: 'https://hydration.subscan.io/extrinsic/' },
+  hy: { name: 'Hydration', para: 2034, urls: ['https://rpc.hydradx.cloud', 'https://hydration-rpc.n.dwellir.com'], fee: { symbol: 'HDX', decimals: 12 }, explorer: 'https://hydration-explorer.neckwork.net/extrinsic/' },
 };
 
 const at = (parents, ...x) => ({ parents, interior: { [`X${x.length}`]: x } });
