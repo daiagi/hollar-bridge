@@ -191,7 +191,7 @@ async function refreshBalances() {
 async function useWallet(wallet, preferred) {
   failure = '';
   try {
-    const { accounts, signer } = await window.injectedWeb3[wallet].enable('HOLLAR bridge');
+    const { accounts, signer } = await window.injectedWeb3[wallet].enable('HollarHop');
     const usable = (await accounts.get()).filter(({ type, address }) => type !== 'ethereum' && !address.startsWith('0x'));
     if (!usable.length) throw new Error(`${wallet} shared no Polkadot account with this page.`);
     const chosen = usable.find((a) => a.address === preferred) ?? (usable.length === 1 ? usable[0]

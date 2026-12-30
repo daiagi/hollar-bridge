@@ -1,8 +1,8 @@
-# HOLLAR bridge
+# HollarHop
 
 A small web page that moves HOLLAR between Polkadot Asset Hub and Hydration, and swaps it on Hydration.
 
-Live: https://earnest-tapioca-d8fcd1.netlify.app/
+Live: https://hollarhop.com
 
 An independent, community-built tool. Swaps run on [Hydration](https://app.hydration.net). The code has not been audited, so check each transaction in your wallet before you approve it.
 
