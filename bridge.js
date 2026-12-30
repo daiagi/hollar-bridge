@@ -154,8 +154,8 @@ async function dryRun(chain, call, who) {
   return run.asOk;
 }
 
-/** Runs the forwarded message on the destination chain and returns the amount credited to `who`. */
-async function dryRunArrival(from, to, effects, who) {
+/** Runs the one message a transaction sends to `to` there, and returns what it did. */
+async function dryRunMessage(from, to, effects) {
   const { api, name, para } = CHAINS[to];
   const messages = effects.forwardedXcms
     .filter(([location]) => location.toString().includes(`"parachain":${para}`))
@@ -163,13 +163,20 @@ async function dryRunArrival(from, to, effects, who) {
   if (messages.length !== 1) throw new Error(`Expected one message to ${name}, got ${messages.length}`);
   const run = await api.call.dryRunApi.dryRunXcm({ V5: at(1, { Parachain: CHAINS[from].para }) }, messages[0].toHex());
   if (run.isErr) throw new Error(`Dry run unavailable on ${name}: ${run.asErr}`);
-  const { executionResult, emittedEvents } = run.asOk;
+  const { executionResult } = run.asOk;
   if (!executionResult.isComplete) {
     const reason = Object.keys(executionResult.toJSON().incomplete?.error?.error ?? {})[0] ?? executionResult.toString();
     throw new Error(`${name} would reject this transfer (${reason}). Usually the amount is too small.`);
   }
+  return run.asOk;
+}
+
+/** Follows a transaction's messages to `to`, by way of Hydration for a swap that starts on Asset Hub. Returns the amount that arrives. */
+async function dryRunArrival(from, to, effects, who) {
+  const last = from === to ? await dryRunMessage('ah', 'hy', effects) : effects;
+  const { emittedEvents } = await dryRunMessage(from === to ? 'hy' : from, to, last);
   const credited = emittedEvents.find((e) => /^Deposit(ed)?$/.test(e.method) && e.data.who?.eq(who));
-  if (!credited) throw new Error(`Arrival on ${name} credits nothing to ${who}`);
+  if (!credited) throw new Error(`Arrival on ${CHAINS[to].name} credits nothing to ${who}`);
   return credited.data.amount.toBigInt();
 }
 
@@ -190,12 +197,43 @@ const transfer = (from, to, symbol, amount, who) => {
   );
 };
 
+/**
+ * The whole trip as one transaction on Asset Hub: HOLLAR to Hydration, the swap, and the coin back.
+ * If the swap gives less than `minimum`, the HOLLAR goes back to Asset Hub instead.
+ */
+const roundTrip = (output, amount, minimum, who) => {
+  const { api } = CHAINS.ah;
+  const id = api.createType('AccountId32', who).toHex();
+  const beneficiary = at(0, { AccountId32: { network: null, id } });
+  const { location: hollar } = ASSETS.HOLLAR;
+  const { location: coin } = ASSETS[output];
+  const all = (asset) => ({ Wild: { AllOf: { id: asset, fun: 'Fungible' } } });
+  const deposit = { DepositAsset: { assets: { Wild: { AllCounted: 2 } }, beneficiary } };
+  const arrive = (asset, fee) => [{ BuyExecution: { fees: { id: asset, fun: { Fungible: fee } }, weightLimit: 'Unlimited' } }, deposit];
+  const assetHub = at(1, { Parachain: CHAINS.ah.para });
+  return api.tx.polkadotXcm.transferAssetsUsingTypeAndThen(
+    { V5: at(1, { Parachain: CHAINS.hy.para }) },
+    { V5: [{ id: hollar.ah, fun: { Fungible: amount } }] },
+    'DestinationReserve',
+    { V5: hollar.ah },
+    'DestinationReserve',
+    { V5: [
+      { SetErrorHandler: [{ DepositReserveAsset: { assets: all(hollar.hy), dest: assetHub, xcm: arrive(hollar.ah, amount / 2n) } }] },
+      { SetAppendix: [{ RefundSurplus: null }, deposit] }, // whatever is left goes to the same account on Hydration
+      { ExchangeAsset: { give: all(hollar.hy), want: [{ id: coin.hy, fun: { Fungible: minimum } }], maximal: true } },
+      { InitiateReserveWithdraw: { assets: all(coin.hy), reserve: assetHub, xcm: arrive(coin.ah, minimum) } },
+    ] },
+    'Unlimited',
+  );
+};
+
 // An empty route makes the runtime use the route stored on chain for this pair.
 const sell = (output, amount, minimum) =>
   CHAINS.hy.api.tx.router.sell(ASSETS.HOLLAR.hydrationId, ASSETS[output].hydrationId, amount, minimum, []);
 
-const amountOut = (effects) =>
-  effects.emittedEvents.find((e) => e.section === 'router' && e.method === 'Executed').data.amountOut.toBigInt();
+const executed = (effects) =>
+  effects.emittedEvents.find((e) => e.section === 'router' && e.method === 'Executed').data;
+const amountOut = (effects) => executed(effects).amountOut.toBigInt();
 
 // Asset Hub's own account on Hydration. It backs all HOLLAR on Asset Hub, so read-only price
 // probes from it are always funded, also at past blocks where the user held nothing.
@@ -223,7 +261,7 @@ async function recentDrop(output, amount) {
 
 /** Dry-runs one step. Without `slippagePct` a swap uses the recommended value. The returned `call` is exactly what gets signed. */
 export async function quote({ from, to, input, output, amount, slippagePct, who }) {
-  await Promise.all([open(from), open(to)]);
+  await Promise.all([open(from), open(to), open('hy')]); // every swap runs on Hydration
   const { api, name, fee } = CHAINS[from];
   if ((await balances(from, who))[input] < amount) throw new Error(`Not enough ${input} on ${name}`);
   const feeCurrency = from === 'hy' ? api.query.multiTransactionPayment.accountCurrencyMap(who) : undefined;
@@ -232,14 +270,17 @@ export async function quote({ from, to, input, output, amount, slippagePct, who 
   const era = api.createType('ExtrinsicEra', { current: 0, period: 64 });
   const feeOf = async (tx) => (await tx.paymentInfo(who, { nonce: 0, era, blockHash: api.genesisHash })).partialFee.toBigInt();
   let call, effects, expected, swap, txFee;
+  const whole = from === 'ah' && to === 'ah';
   if (from === to) {
     const one = 10n ** 18n;
+    // From Asset Hub the swap is part of a round trip, so the first run finds out what reaches it.
     const [probe, small, drop] = await Promise.all([
-      dryRun(from, sell(output, amount, 0n), who),
-      dryRun(from, sell(output, one, 0n), PROBE),
+      whole ? dryRun('ah', roundTrip(output, amount, 1n, who), who).then((run) => dryRunMessage('ah', 'hy', run)) : dryRun('hy', sell(output, amount, 0n), who),
+      dryRun('hy', sell(output, one, 0n), PROBE),
       recentDrop(output, amount),
     ]);
     expected = amountOut(probe);
+    const swapped = executed(probe).amountIn.toBigInt();
     // Twice the worst recent drop, rounded up to 0.1, at least 0.2.
     const recommended = Math.max(2, Math.ceil(drop * 20)) / 10;
     const slippage = slippagePct ?? recommended;
@@ -248,13 +289,19 @@ export async function quote({ from, to, input, output, amount, slippagePct, who 
       recommended,
       slippage,
       minimum: (expected * BigInt(Math.round((100 - slippage) * 100))) / 10000n,
-      impact: Math.max(0, 100 * (1 - (Number(expected) * Number(one)) / (Number(amountOut(small)) * Number(amount)))),
+      impact: Math.max(0, 100 * (1 - (Number(expected) * Number(one)) / (Number(amountOut(small)) * Number(swapped)))),
       route: probe.emittedEvents
         .filter((e) => e.section === 'broadcast')
         .map(({ data: { fillerType: f } }) => (f.isStableswap ? `${f.type} ${f.asStableswap}` : f.type)),
     };
-    call = sell(output, amount, swap.minimum);
+    call = whole ? roundTrip(output, amount, swap.minimum, who) : sell(output, amount, swap.minimum);
     [effects, txFee] = await Promise.all([dryRun(from, call, who), feeOf(call)]);
+    if (whole) {
+      const arrives = await dryRunArrival(from, to, effects, who);
+      swap.minimum -= expected - arrives; // what Asset Hub takes for the arrival
+      swap.cost = amount - swapped;
+      expected = arrives;
+    }
   } else {
     call = transfer(from, to, input, amount, who);
     [effects, txFee] = await Promise.all([dryRun(from, call, who), feeOf(call)]);
@@ -283,8 +330,10 @@ const LIFETIME = 64; // blocks in which a signed transaction is valid
 export async function sign(q, signer) {
   const { api } = CHAINS[q.from];
   const effects = await dryRun(q.from, q.call, q.who);
-  if (q.from !== q.to) await dryRunArrival(q.from, q.to, effects, q.who);
-  const before = (await balances(q.to, q.who))[q.output];
+  if (q.from !== 'hy' || q.to !== 'hy') await dryRunArrival(q.from, q.to, effects, q.who);
+  const held = await balances(q.to, q.who);
+  // The fee leaves the same balance when DOT comes back to Asset Hub.
+  const before = held[q.output] - (q.from === 'ah' && q.output === 'DOT' ? q.fee : 0n);
   // A signature is tied to one block. The newest blocks can still be replaced, which would make the signature invalid.
   const blockHash = await api.rpc.chain.getFinalizedHead();
   const current = (await api.rpc.chain.getHeader(blockHash)).number.toNumber();
@@ -293,7 +342,12 @@ export async function sign(q, signer) {
   const signPayload = (payload) => signer.signPayload({ ...payload, blockNumber });
   const signed = await q.call.signAsync(q.who, { signer: { signPayload }, era, blockHash });
   const first = (await api.rpc.chain.getHeader()).number.toNumber();
-  return { before: before.toString(), hash: signed.hash.toHex(), signed: signed.toHex(), nonce: signed.nonce.toNumber(), first };
+  // For a round trip: the HOLLAR that stays behind, and the Hydration block from which to look for the swap.
+  const trip = q.from === 'ah' && q.to === 'ah' && {
+    rest: (held.HOLLAR - q.amount).toString(),
+    since: await headOf('hy'),
+  };
+  return { before: before.toString(), ...trip, amount: q.amount.toString(), hash: signed.hash.toHex(), signed: signed.toHex(), nonce: signed.nonce.toNumber(), first };
 }
 
 /**
@@ -360,13 +414,64 @@ export async function land({ from, who, hash, signed, nonce, first }) {
   }
 }
 
-/** Watches the destination balance until 5 minutes after `started`. Returns the amount received, if any. */
-export async function waitForArrival({ to, output, who, before, expected, started }) {
+/**
+ * Watches the destination balance until 5 minutes after `started`. Returns the amount `received`,
+ * or the HOLLAR `returned` when a round trip stopped at the swap, or neither when time is up.
+ */
+export async function waitForArrival({ to, output, who, before, expected, started, rest, amount }) {
   for (;;) {
     // A lost connection says nothing about the transfer, so keep trying.
     const now = await balances(to, who).catch(() => undefined);
-    if (now && now[output] - before >= expected / 2n) return now[output] - before;
-    if (Date.now() - started > 300_000) return undefined;
-    await new Promise((r) => setTimeout(r, 3000));
+    if (now && now[output] - before >= expected / 2n) return { received: now[output] - before };
+    const back = now && rest !== undefined ? now.HOLLAR - BigInt(rest) : 0n;
+    // The full amount means a node that has not seen it leave yet: a return always costs something.
+    if (back >= BigInt(amount ?? 0) / 2n && back > 0n && back < BigInt(amount)) return { returned: back };
+    if (Date.now() - started > 300_000) return {};
+    await sleep(3000);
+  }
+}
+
+/**
+ * The first event in these blocks that `find` picks, as "block-index", the way explorers name it.
+ * `seen` keeps results by hash, as new blocks can still be replaced.
+ */
+async function locate(chain, numbers, find, seen = new Map()) {
+  const { rpc, query } = CHAINS[chain].api;
+  const found = await Promise.all(numbers.map(async (number) => {
+    const hash = (await rpc.chain.getBlockHash(number)).toHex();
+    if (!seen.has(hash)) seen.set(hash, find(await query.system.events.at(hash)));
+    return seen.get(hash) >= 0 ? `${number}-${seen.get(hash)}` : undefined;
+  }));
+  return found.find(Boolean);
+}
+const headOf = async (chain) => (await CHAINS[chain].api.rpc.chain.getHeader()).number.toNumber();
+const range = (from, to) => Array.from({ length: Math.max(to - from + 1, 0) }, (_, i) => from + i);
+
+/** Returns a function that looks for a round trip's swap on Hydration. */
+export function swapFinder({ who, output, amount, since }) {
+  const seen = new Map();
+  const isSwap = ({ event: { section, method, data } }) => section === 'router' && method === 'Executed'
+    && data.assetIn.eq(ASSETS.HOLLAR.hydrationId) && data.assetOut.eq(ASSETS[output].hydrationId)
+    && data.amountIn.toBigInt() < BigInt(amount) && data.amountIn.toBigInt() > BigInt(amount) / 2n;
+  // Every trip leaves a trace of HOLLAR in the user's account there.
+  const isTrace = ({ event: { section, method, data } }) => section === 'currencies' && method === 'Deposited' && data.who.eq(who);
+  return async () => {
+    await open('hy');
+    const numbers = range(since, Math.min(await headOf('hy'), since + 100));
+    return locate('hy', numbers, (events) => (events.some(isTrace) ? events.findIndex(isSwap) : -1), seen);
+  };
+}
+
+/** The event on Asset Hub in which a round trip's coin arrived. Searches back from the newest, where it usually is. */
+export async function findArrival({ who, output, expected, first }) {
+  await open('ah');
+  // Arrivals happen outside of transactions, unlike a refunded fee.
+  const isArrival = ({ phase, event: { section, method, data } }) => !phase.isApplyExtrinsic
+    && /^(assets|foreignAssets|balances)$/.test(section) && /^(Deposit(ed)?|Issued|Minted)$/.test(method)
+    && (data.who ?? data.owner)?.eq(who) && data.amount.toBigInt() > BigInt(expected) / 2n
+    && (section === 'balances') === (output === 'DOT');
+  for (let to = Math.min(await headOf('ah'), first + 250); to > first; to -= 10) {
+    const event = await locate('ah', range(Math.max(to - 9, first), to), (events) => events.findIndex(isArrival));
+    if (event) return event;
   }
 }

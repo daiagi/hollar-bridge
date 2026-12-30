@@ -33,7 +33,14 @@
   #account span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .menu::after { content: ''; width: 7px; height: 7px; margin: -4px 2px 0 2px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); flex: none; }
 
-  #tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 24px 0 12px; }
+  #modes { display: grid; grid-template-columns: 1fr 1fr; padding: 4px; margin-top: 20px; background: var(--line); border-radius: 999px; }
+  #modes button { min-height: 38px; border-radius: 999px; font-weight: 600; color: var(--dim); }
+  #modes [aria-pressed=true] { background: var(--card); color: var(--accent); box-shadow: 0 1px 2px #0000001f; }
+  #mode-note { text-align: center; margin: 8px 0 12px; }
+  #route { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 10px 8px 0; }
+  #route i { flex: 0 0 26px; border-top: 2px dotted var(--accent); }
+  #route b { color: var(--text); font-weight: 600; }
+  #tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 0 0 12px; }
   #tabs button { text-align: left; border-top: 3px solid var(--line); padding: 8px 0 4px; color: var(--dim); font-size: 13px; }
   #tabs b { display: block; font-size: 15px; font-weight: 600; color: var(--text); }
   #tabs .done, #tabs [aria-current] { border-color: var(--accent); }
@@ -91,7 +98,7 @@
   #receipt .actions { margin-top: auto; }
   #receipt button { width: 100%; min-height: 48px; border-radius: 14px; font-weight: 600; color: var(--accent); }
   #receipt .main { min-height: 54px; background: var(--accent); color: var(--on-accent); font-size: 17px; }
-  .stages { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin: 10px 0 0; padding: 0; list-style: none; font-size: 13px; color: var(--dim); }
+  .stages { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 6px; margin: 10px 0 0; padding: 0; list-style: none; font-size: 13px; color: var(--dim); }
   .stages li { border-top: 3px solid var(--line); padding: 6px 0 0; }
   .stages .past { border-color: var(--accent); color: var(--text); }
   .stages .now { border-color: var(--accent); color: var(--accent); font-weight: 600; animation: pulse 1.4s ease-in-out infinite; }
@@ -118,6 +125,8 @@
     <h1>HollarHop</h1>
     <button id="account" class="pill menu" hidden><span></span></button>
   </header>
+  <div id="modes" role="group" aria-label="Mode"></div>
+  <p id="mode-note" class="dim"></p>
   <nav id="tabs" aria-label="Steps"></nav>
   <div class="card">
    <div id="form">
@@ -140,6 +149,7 @@
       <label id="slippage-row" class="row"><span class="dim">Max slippage %</span><input id="slippage" inputmode="decimal" autocomplete="off" placeholder="Auto"></label>
       <table id="details"></table>
     </details>
+    <div id="route" class="dim"><b>Asset Hub</b><i></i><span>swap on <b>Hydration</b></span><i></i><b>Asset Hub</b></div>
     <p id="message" role="status"></p>
     <button id="go"></button>
    </div>

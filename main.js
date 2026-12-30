@@ -1,5 +1,5 @@
 import { encodeAddress } from '@polkadot/util-crypto';
-import { ASSETS, CHAINS, balances, land, open, quote, sign, waitForArrival } from './bridge.js';
+import { ASSETS, CHAINS, balances, findArrival, land, open, quote, sign, swapFinder, waitForArrival } from './bridge.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const el = (tag, props, ...children) => {
@@ -10,15 +10,20 @@ const el = (tag, props, ...children) => {
 
 const SWAPPABLE = Object.keys(ASSETS).filter((symbol) => symbol !== 'HOLLAR');
 // `coin` is the one the user picks: what a swap buys, or what a transfer sends.
+const makeStep = (step) => ({ ...step, isSwap: step.from === step.to, amount: '', done: false });
+// The whole trip with one signature. The other coins are swapped step by step until they are tried this way.
+const TRIP = makeStep({ title: 'Swap', from: 'ah', to: 'ah', coin: 'USDT', choices: ['USDT', 'USDC', 'DOT'] });
+const isTrip = ({ from, to }) => from === 'ah' && to === 'ah';
 const STEPS = [
   { title: 'Bridge', from: 'ah', to: 'hy', coin: 'HOLLAR', choices: ['HOLLAR'] },
   { title: 'Swap', from: 'hy', to: 'hy', coin: 'USDT', choices: SWAPPABLE },
   { title: 'Send back', from: 'hy', to: 'ah', coin: 'USDT', choices: ['HOLLAR', ...SWAPPABLE] },
-].map((step) => ({ ...step, isSwap: step.from === step.to, amount: '', done: false }));
+].map(makeStep);
 const inputOf = (s) => (s.isSwap ? 'HOLLAR' : s.coin);
 const STAGES = ['Approved', 'Confirmed', 'Received'];
 
-let step = STEPS[0];
+let step = localStorage.getItem('mode') === 'steps' ? STEPS[0] : TRIP;
+let lastStep = STEPS[0]; // where the step by step mode reopens
 let account; // { address, name, wallet, signer }
 let held = {}; // { ah, hy }: symbol to balance, each missing until loaded
 let offline = {}; // { ah, hy }: why the last balance request failed
@@ -123,7 +128,9 @@ const unfinished = () => activity.filter((tx) => tx.stage < 3 && !tx.error);
 const blocker = (q) => unfinished().find((tx) => tx.who === q.who && (
   (tx.stage === 1 && tx.from === q.from)
   || (tx.to === q.from && tx.output === q.input)
-  || (tx.to === q.to && tx.output === q.output)));
+  || (tx.to === q.to && tx.output === q.output)
+  // A round trip can bring its HOLLAR back to Asset Hub.
+  || (isTrip(tx) && ((q.from === 'ah' && q.input === 'HOLLAR') || (q.to === 'ah' && q.output === 'HOLLAR')))));
 const save = () => localStorage.setItem('activity', JSON.stringify(activity));
 
 async function send() {
@@ -166,6 +173,23 @@ async function send() {
 const SLOW = 20_000;
 
 /** Follows a signed transaction into a block and to its arrival, also after a page reload. */
+/** Notes a round trip's swap on Hydration. It is only shown, so a failed lookup changes nothing else. */
+async function followSwap(tx, arrival) {
+  const find = swapFinder(tx);
+  const look = async () => { tx.swapEvent = await find().catch(() => undefined) ?? tx.swapEvent; };
+  let over = false;
+  arrival.then(() => { over = true; });
+  while (!over && !tx.swapEvent) {
+    await look();
+    if (tx.swapEvent) {
+      save();
+      render();
+    } else await Promise.race([arrival, new Promise((resolve) => setTimeout(resolve, 3000))]);
+  }
+  await arrival;
+  await look(); // by now its block is settled
+}
+
 async function track(tx) {
   try {
     if (tx.stage === 1 && tx.signed) {
@@ -175,8 +199,11 @@ async function track(tx) {
       save();
       refreshBalances();
     }
-    const received = await waitForArrival({ ...tx, before: BigInt(tx.before), expected: BigInt(tx.expected), started: Date.now() });
+    const arrival = waitForArrival({ ...tx, before: BigInt(tx.before), expected: BigInt(tx.expected), started: Date.now() });
+    if (tx.since) await followSwap(tx, arrival);
+    const { received, returned } = await arrival;
     if (received) Object.assign(tx, { stage: 3, received: received.toString(), seconds: Math.round((Date.now() - tx.started) / 1000) });
+    else if (returned) Object.assign(tx, { returned: returned.toString(), error: `The swap did not reach your minimum, so it stopped. ${show(returned, 'HOLLAR')} is back in your account on Asset Hub.` });
     else tx.error = `No ${tx.output} seen on ${CHAINS[tx.to].name} within 5 minutes. Check the explorer before you retry.`;
   } catch (error) {
     tx.error = error.message;
@@ -185,6 +212,11 @@ async function track(tx) {
   delete tx.signed;
   save();
   await refreshBalances();
+  if (tx.since && tx.received) {
+    tx.arrivalEvent = await findArrival(tx).catch(() => undefined); // only for the link
+    save();
+    render();
+  }
 }
 
 // ---- Wallet
@@ -253,12 +285,16 @@ $('#account').onclick = async () => {
 
 function openStep(next) {
   step = next;
+  if (step !== TRIP) lastStep = step;
+  localStorage.setItem('mode', step === TRIP ? 'trip' : 'steps');
   receipt = undefined;
   failure = '';
   $('#amount').value = step.amount;
   requote(0);
 }
 
+$('#modes').append(...[['One click', () => TRIP], ['Step by step', () => lastStep]].map(([label, target]) =>
+  el('button', { onclick: () => openStep(target()) }, label)));
 $('#tabs').append(...STEPS.map((s, i) => el('button', { onclick: () => openStep(s) }, el('span', {}, `Step ${i + 1}`), el('b', {}, s.title))));
 $('#amount').oninput = () => {
   step.amount = $('#amount').value;
@@ -338,6 +374,11 @@ function render() {
   $('#account').hidden = !account;
   if (account) $('#account span').textContent = `${brief(polkadotAddress(account.address))} · ${account.name}`;
   $('#account').disabled = busy;
+  const trip = step === TRIP;
+  [...$('#modes').children].forEach((mode, i) => mode.setAttribute('aria-pressed', String(trip === (i === 0))));
+  $('#mode-note').textContent = trip ? 'One approval for the whole trip.' : 'You approve each step.';
+  $('#tabs').hidden = trip;
+  $('#route').hidden = !trip;
   STEPS.forEach((s, i) => {
     const tab = $('#tabs').children[i];
     tab.classList.toggle('done', s.done);
@@ -369,7 +410,7 @@ function render() {
   receive.classList.toggle('empty', !q);
   setValue(receive, receive.textContent);
   $('#to-chain').textContent = !q ? `on ${CHAINS[to].name}`
-    : q.swap ? `at least ${short(q.swap.minimum, ASSETS[coin].decimals)} · price impact ${q.swap.impact.toFixed(2)}%`
+    : q.swap ? `${trip ? 'on Asset Hub · ' : ''}at least ${short(q.swap.minimum, ASSETS[coin].decimals)} · price impact ${q.swap.impact.toFixed(2)}%`
     : `on ${CHAINS[to].name}, after its arrival fee`;
 
   $('#info').hidden = !isSwap && !q;
@@ -382,12 +423,13 @@ function render() {
     const cost = `${short(q.fee, fee.decimals)} ${fee.symbol}`;
     const units = (value, symbol) => Number(format(value, ASSETS[symbol].decimals));
     if (q.swap) $('#rate').textContent = `1 HOLLAR = ${(units(q.expected, coin) / units(q.amount, input)).toPrecision(6)} ${coin}`;
-    $('#fee').textContent = `Fee ${cost}`;
+    $('#fee').textContent = trip ? `Fees ${show(q.swap.cost, 'HOLLAR')} + ${cost}` : `Fee ${cost}`;
     fillTable($('#details'), [
       ...(q.swap ? [
         ['Slippage used', `${q.swap.slippage}% (recommended ${q.swap.recommended}%)`],
         ['Worst recent drop', `${q.swap.drop.toFixed(3)}% in 50 seconds, last 10 minutes`],
-        ['Below the minimum', 'Swap fails, you keep your HOLLAR'],
+        ['Below the minimum', trip ? 'Swap stops, your HOLLAR comes back to Asset Hub' : 'Swap fails, you keep your HOLLAR'],
+        ...(trip ? [['Cost on Hydration', `${show(q.swap.cost, 'HOLLAR')}, taken before the swap`]] : []),
         ['Route', q.swap.route.join(', ')],
       ] : [['Minimum', 'Not enforced for transfers']]),
       ['You pay', exact(q.amount, input)],
@@ -410,40 +452,51 @@ function render() {
   renderBalances();
 }
 
-const stages = (tx) => el('ol', { className: 'stages' }, ...STAGES.map((name, i) =>
-  el('li', { className: i < tx.stage ? 'past' : i === tx.stage ? 'now' : '' }, i < tx.stage ? `${name} ✓` : name)));
-const explorerLink = (tx) => (tx.hash && (tx.stage > 1 || tx.error)
-  ? el('a', { href: CHAINS[tx.from].explorer + tx.hash, target: '_blank', rel: 'noreferrer' }, 'Explorer') : '');
+const outside = (href, label) => el('a', { href, target: '_blank', rel: 'noreferrer' }, label);
+function stages(tx) {
+  // Each stage of a round trip links to where it can be checked.
+  const list = isTrip(tx) ? [['Approved'], ['Left Asset Hub', CHAINS.ah.explorer + tx.hash], ['Swapped on Hydration', tx.swapEvent && CHAINS.hy.explorer.replace('extrinsic', 'swap') + tx.swapEvent.replace('-', '-e')], ['Back on Asset Hub', tx.arrivalEvent && CHAINS.ah.explorer.replace('extrinsic', 'event') + tx.arrivalEvent]]
+    : STAGES.map((name) => [name]);
+  const reached = tx.stage === 3 ? list.length : tx.stage + (tx.stage === 2 && tx.swapEvent ? 1 : 0);
+  return el('ol', { className: 'stages' }, ...list.map(([name, link], i) => (i < reached
+    ? el('li', { className: 'past' }, link ? outside(link, name) : name, ' ✓')
+    : el('li', { className: i === reached ? 'now' : '' }, name))));
+}
+const explorerLink = (tx) => (tx.hash && (tx.error || (tx.stage > 1 && !isTrip(tx)))
+  ? outside(CHAINS[tx.from].explorer + tx.hash, 'Explorer') : '');
 const isSlow = (tx) => !tx.error && tx.stage === 1 && Date.now() - tx.started > SLOW;
 
 /** One transaction from the wallet's question to its result. It stays until the user picks what is next. */
 function renderReceipt(shown) {
   const { tx, step: sent, amount } = shown;
-  const state = [tx.stage, tx.error, isSlow(tx)].join();
+  const state = [tx.stage, tx.swapEvent, tx.arrivalEvent, tx.error, isSlow(tx)].join();
   if (shown.state === state) return; // keeps the focus and lets screen readers hear only real changes
   shown.state = state;
   const [from, to] = [CHAINS[tx.from].name, CHAINS[tx.to].name];
   const received = tx.received && show(BigInt(tx.received), tx.output);
-  const [title, text] = tx.error ? [tx.hash ? 'Please check this one' : 'Nothing was sent', tx.error]
+  const trip = isTrip(tx);
+  const [title, text] = tx.returned ? ['Not swapped. Your HOLLAR is back', tx.error]
+    : tx.error ? [tx.hash ? 'Please check this one' : 'Nothing was sent', tx.error]
     : isSlow(tx) ? [`Still waiting for ${from}`, `This happens when the network is busy. If ${from} does not confirm it within about 3 minutes, it expires and you keep your ${tx.input}.`]
     : [
-      ['Approve in your wallet', 'Check that the amounts match, then approve. Nothing is sent before that.'],
+      ['Approve in your wallet', `${trip ? 'One approval covers the whole trip.' : 'Check that the amounts match, then approve.'} Nothing is sent before that.`],
       [`Sent. Waiting for ${from} to confirm`, 'Usually takes under a minute. You do not have to wait here.'],
-      [`Confirmed. Your ${tx.output} is on its way`, `It is arriving on ${to}. You do not have to wait here.`],
+      trip ? [tx.swapEvent ? `Swapped. Your ${tx.output} is coming back` : 'On its way to Hydration for the swap', 'No more approvals are needed. You do not have to wait here.'] : [`Confirmed. Your ${tx.output} is on its way`, `It is arriving on ${to}. You do not have to wait here.`],
       [`${received} received`, `It is in your account on ${to}.`],
     ][tx.stage];
   const heading = $('#receipt h2');
   heading.textContent = title;
-  heading.className = tx.error ? 'bad' : '';
+  heading.className = tx.error && !tx.returned ? 'bad' : '';
   $('#receipt p').textContent = text;
   $('#receipt .progress').replaceChildren(tx.error ? '' : stages(tx));
   fillTable($('#receipt table'), [
     [sent.isSwap ? 'You swap' : 'You send', `${tx.paid} on ${from}`],
     ...(received ? [['You received', received], ['Time', `${tx.seconds} s`]]
+      : tx.returned ? [['You got back', show(BigInt(tx.returned), 'HOLLAR')]]
       : [['You receive', `about ${show(BigInt(tx.expected), tx.output)}`], ...(tx.least ? [['At least', tx.least]] : [])]),
     ...(explorerLink(tx) ? [['Details', explorerLink(tx)]] : []),
   ]);
-  const next = STEPS[STEPS.indexOf(sent) + 1];
+  const next = sent === TRIP ? undefined : STEPS[STEPS.indexOf(sent) + 1];
   const again = el('button', { onclick: () => openStep(sent) }, 'Start another transaction');
   const main = received && next ? el('button', { className: 'main', onclick: () => {
     if (!next.isSwap) next.coin = tx.output;
@@ -451,7 +504,10 @@ function renderReceipt(shown) {
     next.amount = format(BigInt(tx.received), ASSETS[tx.output].decimals);
     openStep(next);
   } }, `Next: ${next.title}`)
-    : tx.error && !tx.hash ? el('button', { className: 'main', onclick: () => { sent.amount = amount; openStep(sent); } }, 'Try again') : '';
+    : tx.returned || (tx.error && !tx.hash) ? el('button', { className: 'main', onclick: () => {
+      sent.amount = tx.returned ? format(BigInt(tx.returned), ASSETS.HOLLAR.decimals) : amount;
+      openStep(sent);
+    } }, 'Try again') : '';
   $('#receipt .actions').replaceChildren(...(tx.stage ? [main, tx.error && !tx.hash ? '' : again] : []));
 }
 
@@ -465,9 +521,9 @@ function renderActivity() {
     const row = el('li', {},
       el('div', { className: 'row' }, el('span', {}, tx.title), link),
       done ? el('div', { className: 'dim' }, `Received ${show(BigInt(tx.received), tx.output)} in ${tx.seconds} s`) : '',
-      tx.error ? el('div', { className: 'bad' }, tx.error) : '',
+      tx.error ? el('div', { className: tx.returned ? 'dim' : 'bad' }, tx.error) : '',
       isSlow(tx) ? el('div', { className: 'warn' }, `Taking longer than usual, so it is being sent again. If it is not in a block within about 3 minutes it expires, and your ${tx.input ?? 'coins'} will not have moved.`) : '');
-    if (!done && !tx.error) row.append(stages(tx));
+    if (!tx.error && (!done || isTrip(tx))) row.append(stages(tx));
     return row;
   }));
 }

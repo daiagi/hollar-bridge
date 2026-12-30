@@ -8,11 +8,15 @@ An independent, community-built tool. Swaps run on [Hydration](https://app.hydra
 
 ## What it does
 
+**One click:** swap HOLLAR on Asset Hub for USDT, USDC or DOT on Asset Hub, with one signature. The transaction carries the whole trip: HOLLAR goes to Hydration, is swapped there, and the result comes back. If the price falls below your minimum, the swap stops and the HOLLAR comes back to Asset Hub, less the network costs. You need DOT for the fee, but no HDX.
+
+**Step by step:**
+
 1. **Bridge:** send HOLLAR from Asset Hub to Hydration.
 2. **Swap:** swap HOLLAR for USDT, USDC, DOT, ETH, wstETH or tBTC on Hydration.
 3. **Send back:** send the result, or HOLLAR itself, back to Asset Hub.
 
-Each step is a separate transaction that you approve in your own wallet.
+Each step is a separate transaction that you approve in your own wallet. The steps on Hydration need HDX for the fee.
 
 ## Safety
 
@@ -21,7 +25,7 @@ Each step is a separate transaction that you approve in your own wallet.
 - It never sees your seed phrase or keys. Signing happens in your wallet extension.
 - Funds always go to the account that signs. There is no recipient field and no added fee.
 - Every transaction is dry-run on the live chain before you can sign it, and again just before signing. Transfers are also dry-run on the destination chain.
-- Swaps have an enforced minimum. If the price falls below it, the swap fails and you keep your HOLLAR.
+- Swaps have an enforced minimum. If the price falls below it, the swap does not happen and you keep your HOLLAR.
 - Transfers between chains have no enforced minimum. The page shows the expected amount after the arrival fee.
 
 A passing dry run is strong evidence, not a guarantee.
