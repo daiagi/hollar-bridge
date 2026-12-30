@@ -90,7 +90,7 @@ function requote(delay = 500) {
   const input = inputOf(step);
   const amount = parse(step.amount, input);
   quoted = {};
-  if (account && amount && amount <= held[step.from]?.[input] && !pending()) {
+  if (account && amount && amount <= held[step.from]?.[input] && !approving) {
     quoted = { loading: true };
     quoteTimer = setTimeout(() => runQuote(version, amount), delay);
   }
@@ -117,7 +117,12 @@ async function runQuote(version, amount) {
 
 // ---- Transactions
 
-const pending = () => approving ?? activity.find((tx) => tx.stage < 3 && !tx.error);
+const unfinished = () => activity.filter((tx) => tx.stage < 3 && !tx.error);
+/** The unfinished transaction a new one has to wait for: it is not in a block yet, or its arrival is read from the same balance. */
+const blocker = (q) => unfinished().find((tx) => tx.who === q.who && (
+  (tx.stage === 1 && tx.from === q.from)
+  || (tx.to === q.from && tx.output === q.input)
+  || (tx.to === q.to && tx.output === q.output)));
 const save = () => localStorage.setItem('activity', JSON.stringify(activity));
 
 async function send() {
@@ -143,18 +148,23 @@ async function send() {
     requote(0);
     return;
   }
-  render();
+  // The activity list follows it from here, so the form is free for the next one.
+  const { amount } = sent;
+  const fill = (target, value) => {
+    target.amount = value;
+    if (step === target) openStep(target);
+  };
+  fill(sent, '');
   await track(tx);
-  if (tx.stage > 1) {
-    sent.amount = '';
-    sent.done = true;
-  }
+  if (tx.stage > 1) sent.done = true;
+  const idle = step === sent && !sent.amount && account?.address === tx.who;
   const next = STEPS[STEPS.indexOf(sent) + 1];
-  if (tx.received && next && step === sent) {
+  if (idle && tx.error && tx.stage === 1) fill(sent, amount);
+  else if (idle && tx.received && next) {
     if (!next.isSwap) next.coin = tx.output;
-    next.amount = format(BigInt(tx.received), ASSETS[tx.output].decimals);
     next.done = false;
-    openStep(next);
+    step = next;
+    fill(next, format(BigInt(tx.received), ASSETS[tx.output].decimals));
   } else requote(0);
 }
 
@@ -168,7 +178,7 @@ async function track(tx) {
       await land(tx);
       tx.stage = 2;
       save();
-      render();
+      refreshBalances();
     }
     const received = await waitForArrival({ ...tx, before: BigInt(tx.before), expected: BigInt(tx.expected), started: Date.now() });
     if (received) Object.assign(tx, { stage: 3, received: received.toString(), seconds: Math.round((Date.now() - tx.started) / 1000) });
@@ -283,7 +293,7 @@ async function chooseCoin() {
 function coinButton(symbol, chain, selectable) {
   const content = [logo(symbol, chain), symbol];
   return selectable
-    ? el('button', { className: 'pill coin menu', onclick: chooseCoin, disabled: Boolean(pending()), ariaLabel: `${symbol}, change coin` }, ...content)
+    ? el('button', { className: 'pill coin menu', onclick: chooseCoin, disabled: Boolean(approving), ariaLabel: `${symbol}, change coin` }, ...content)
     : el('span', { className: 'pill coin' }, ...content);
 }
 
@@ -295,11 +305,10 @@ function setValue(node, text) {
 /** The one main button always says what is next, or what is missing. */
 function nextAction() {
   const { q, error, loading } = quoted;
-  const tx = pending();
   const input = inputOf(step);
   const wait = (label) => ({ label });
   const busy = (label) => ({ label, busy: true });
-  if (tx) return busy(['Approve in your wallet', 'Waiting for a block', `Waiting for ${tx.output} on ${CHAINS[tx.to].name}`][tx.stage]);
+  if (approving) return busy('Approve in your wallet');
   if (!account) return Object.keys(window.injectedWeb3 ?? {}).length ? { label: 'Connect wallet', run: chooseWallet } : wait('No wallet extension found');
   if (!step.amount.trim()) return wait('Enter an amount');
   const amount = parse(step.amount, input);
@@ -310,6 +319,8 @@ function nextAction() {
   if (loading) return busy(checking);
   if (error) return { label: 'Check again', run: () => requote(0) };
   if (!q) return busy(checking);
+  const tx = blocker(q);
+  if (tx) return busy(tx.stage === 1 ? 'Waiting for your last transaction' : `Waiting for ${tx.output} on ${CHAINS[tx.to].name}`);
   return { label: step.isSwap ? `Swap ${show(q.amount, q.input)} for ${q.output}` : `Send ${show(q.amount, q.input)} to ${CHAINS[q.to].name}`, run: send };
 }
 
@@ -326,7 +337,7 @@ function render() {
   const { q, error, loading } = quoted;
   const { from, to, isSwap, coin } = step;
   const input = inputOf(step);
-  const busy = Boolean(pending());
+  const busy = Boolean(approving);
 
   $('#account').hidden = !account;
   if (account) $('#account span').textContent = `${brief(polkadotAddress(account.address))} · ${account.name}`;
@@ -453,8 +464,7 @@ async function keepFresh() {
 if (location.protocol === 'https:') new Image().src = `https://baruchf.goatcounter.com/count?p=/hollar-bridge&rnd=${Date.now()}`;
 
 render();
-const unfinished = pending();
-if (unfinished) track(unfinished).then(() => requote(0));
+unfinished().forEach((tx) => track(tx).then(() => requote(0)));
 keepFresh();
 // Balances first. A locked wallet can keep us waiting, so not for long.
 await Promise.race([restoreWallet(), new Promise((resolve) => setTimeout(resolve, 2000))]);
