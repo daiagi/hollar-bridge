@@ -1,10 +1,10 @@
-# HOLLAR bridge (unofficial)
+# HOLLAR bridge
 
 A small web page that moves HOLLAR between Polkadot Asset Hub and Hydration, and swaps it on Hydration.
 
 Live: https://earnest-tapioca-d8fcd1.netlify.app/
 
-> **Unofficial.** This is an independent tool. It is not made, reviewed or endorsed by Hydration, Polkadot or any coin issuer. It has not been audited. It moves real funds: check every transaction in your wallet and use it at your own risk. The official Hydration app is https://app.hydration.net.
+An independent, community-built tool. Swaps run on [Hydration](https://app.hydration.net). The code has not been audited, so check each transaction in your wallet before you approve it.
 
 ## What it does
 

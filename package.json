@@ -1,6 +1,6 @@
 {
   "name": "hollar-bridge",
-  "description": "Unofficial tool to move HOLLAR between Polkadot Asset Hub and Hydration, and swap it",
+  "description": "Tool to move HOLLAR between Polkadot Asset Hub and Hydration, and swap it",
   "license": "MIT",
   "private": true,
   "repository": "github:daiagi/hollar-bridge",
