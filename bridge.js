@@ -315,7 +315,9 @@ export async function land({ from, who, hash, signed, nonce, first }) {
     if (heard.length && heard.every(({ error }) => error && error.code !== 1012 && error.code !== 1013)) refusal = reason(heard[0].error);
   });
   let sentAt = Date.now();
-  const last = first + LIFETIME + 5;
+  // From the finalized block it was signed on. Hydration can drop a dozen new blocks at once, so it can land before `first`.
+  const start = api.createType('Extrinsic', signed).era.asMortalEra.birth(first);
+  const last = start + LIFETIME + 5;
   const checked = new Set();
   for (;;) {
     let failure;
@@ -334,7 +336,7 @@ export async function land({ from, who, hash, signed, nonce, first }) {
           break;
         }
         walked.push(blockHash);
-        if (block.header.number.toNumber() <= first) break;
+        if (block.header.number.toNumber() <= start) break;
         blockHash = block.header.parentHash.toHex();
       }
       if (!failure) {

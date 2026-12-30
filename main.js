@@ -16,7 +16,7 @@ const STEPS = [
   { title: 'Send back', from: 'hy', to: 'ah', coin: 'USDT', choices: ['HOLLAR', ...SWAPPABLE] },
 ].map((step) => ({ ...step, isSwap: step.from === step.to, amount: '', done: false }));
 const inputOf = (s) => (s.isSwap ? 'HOLLAR' : s.coin);
-const STAGES = ['Approve in wallet', 'Into a block', 'Arrival'];
+const STAGES = ['Approved', 'Confirmed', 'Received'];
 
 let step = STEPS[0];
 let account; // { address, name, wallet, signer }
@@ -24,6 +24,7 @@ let held = {}; // { ah, hy }: symbol to balance, each missing until loaded
 let offline = {}; // { ah, hy }: why the last balance request failed
 let quoted = {}; // { q } or { error } or { loading }
 let failure = ''; // why the last transaction or wallet request failed
+let receipt; // { tx, step, amount } while the card shows a transaction instead of the form
 let approving; // the transaction waiting for the wallet; not saved, because nothing was sent yet
 let activity = JSON.parse(localStorage.getItem('activity') ?? '[]');
 
@@ -132,9 +133,13 @@ async function send() {
   quoteVersion++;
   clearTimeout(quoteTimer);
   const title = sent.isSwap ? `Swap ${show(q.amount, q.input)} for ${q.output}` : `Send ${show(q.amount, q.input)} to ${CHAINS[q.to].name}`;
-  const tx = { title, from: q.from, to: q.to, input: q.input, output: q.output, who: q.who, expected: q.expected.toString(), stage: 0 };
+  const tx = { title, from: q.from, to: q.to, input: q.input, output: q.output, who: q.who, expected: q.expected.toString(), stage: 0,
+    paid: show(q.amount, q.input), least: q.swap && show(q.swap.minimum, q.output) };
   approving = tx;
+  receipt = { tx, step: sent, amount: sent.amount };
+  $('#receipt').style.minHeight = `${$('#form').offsetHeight}px`; // so the page does not jump
   render();
+  $('#receipt h2').focus();
   try {
     Object.assign(tx, await sign(q, account.signer), { started: Date.now(), stage: 1 });
     activity = [tx, ...activity].slice(0, 20);
@@ -144,28 +149,18 @@ async function send() {
   }
   approving = undefined;
   if (failure) {
+    receipt = undefined;
+    render();
     await refreshBalances();
     requote(0);
     return;
   }
-  // The activity list follows it from here, so the form is free for the next one.
-  const { amount } = sent;
-  const fill = (target, value) => {
-    target.amount = value;
-    if (step === target) openStep(target);
-  };
-  fill(sent, '');
+  sent.amount = '';
+  if (step === sent) $('#amount').value = '';
+  requote(0);
   await track(tx);
   if (tx.stage > 1) sent.done = true;
-  const idle = step === sent && !sent.amount && account?.address === tx.who;
-  const next = STEPS[STEPS.indexOf(sent) + 1];
-  if (idle && tx.error && tx.stage === 1) fill(sent, amount);
-  else if (idle && tx.received && next) {
-    if (!next.isSwap) next.coin = tx.output;
-    next.done = false;
-    step = next;
-    fill(next, format(BigInt(tx.received), ASSETS[tx.output].decimals));
-  } else requote(0);
+  requote(0);
 }
 
 const SLOW = 20_000;
@@ -258,6 +253,7 @@ $('#account').onclick = async () => {
 
 function openStep(next) {
   step = next;
+  receipt = undefined;
   failure = '';
   $('#amount').value = step.amount;
   requote(0);
@@ -407,25 +403,71 @@ function render() {
   message.className = failure || error ? 'bad' : 'warn';
   const { label, run, busy: working } = nextAction();
   Object.assign($('#go'), { textContent: label, disabled: !run, onclick: run, className: working ? 'busy' : '' });
+  $('#form').hidden = Boolean(receipt);
+  $('#receipt').hidden = !receipt;
+  if (receipt) renderReceipt(receipt);
   renderActivity();
   renderBalances();
 }
 
+const stages = (tx) => el('ol', { className: 'stages' }, ...STAGES.map((name, i) =>
+  el('li', { className: i < tx.stage ? 'past' : i === tx.stage ? 'now' : '' }, i < tx.stage ? `${name} ✓` : name)));
+const explorerLink = (tx) => (tx.hash && (tx.stage > 1 || tx.error)
+  ? el('a', { href: CHAINS[tx.from].explorer + tx.hash, target: '_blank', rel: 'noreferrer' }, 'Explorer') : '');
+const isSlow = (tx) => !tx.error && tx.stage === 1 && Date.now() - tx.started > SLOW;
+
+/** One transaction from the wallet's question to its result. It stays until the user picks what is next. */
+function renderReceipt(shown) {
+  const { tx, step: sent, amount } = shown;
+  const state = [tx.stage, tx.error, isSlow(tx)].join();
+  if (shown.state === state) return; // keeps the focus and lets screen readers hear only real changes
+  shown.state = state;
+  const [from, to] = [CHAINS[tx.from].name, CHAINS[tx.to].name];
+  const received = tx.received && show(BigInt(tx.received), tx.output);
+  const [title, text] = tx.error ? [tx.hash ? 'Please check this one' : 'Nothing was sent', tx.error]
+    : isSlow(tx) ? [`Still waiting for ${from}`, `This happens when the network is busy. If ${from} does not confirm it within about 3 minutes, it expires and you keep your ${tx.input}.`]
+    : [
+      ['Approve in your wallet', 'Check that the amounts match, then approve. Nothing is sent before that.'],
+      [`Sent. Waiting for ${from} to confirm`, 'Usually takes under a minute. You do not have to wait here.'],
+      [`Confirmed. Your ${tx.output} is on its way`, `It is arriving on ${to}. You do not have to wait here.`],
+      [`${received} received`, `It is in your account on ${to}.`],
+    ][tx.stage];
+  const heading = $('#receipt h2');
+  heading.textContent = title;
+  heading.className = tx.error ? 'bad' : '';
+  $('#receipt p').textContent = text;
+  $('#receipt .progress').replaceChildren(tx.error ? '' : stages(tx));
+  fillTable($('#receipt table'), [
+    [sent.isSwap ? 'You swap' : 'You send', `${tx.paid} on ${from}`],
+    ...(received ? [['You received', received], ['Time', `${tx.seconds} s`]]
+      : [['You receive', `about ${show(BigInt(tx.expected), tx.output)}`], ...(tx.least ? [['At least', tx.least]] : [])]),
+    ...(explorerLink(tx) ? [['Details', explorerLink(tx)]] : []),
+  ]);
+  const next = STEPS[STEPS.indexOf(sent) + 1];
+  const again = el('button', { onclick: () => openStep(sent) }, 'Start another transaction');
+  const main = received && next ? el('button', { className: 'main', onclick: () => {
+    if (!next.isSwap) next.coin = tx.output;
+    next.done = false;
+    next.amount = format(BigInt(tx.received), ASSETS[tx.output].decimals);
+    openStep(next);
+  } }, `Next: ${next.title}`)
+    : tx.error && !tx.hash ? el('button', { className: 'main', onclick: () => { sent.amount = amount; openStep(sent); } }, 'Try again') : '';
+  $('#receipt .actions').replaceChildren(...(tx.stage ? [main, tx.error && !tx.hash ? '' : again] : []));
+}
+
 function renderActivity() {
-  const rows = [...(approving ? [approving] : []), ...activity].slice(0, 6);
+  // The one on the receipt joins the list when the receipt closes, so its status is never shown twice.
+  const rows = [...(approving ? [approving] : []), ...activity].filter((tx) => tx !== receipt?.tx).slice(0, 6);
   $('#activity').hidden = !rows.length;
   $('#activity ul').replaceChildren(...rows.map((tx) => {
-    const link = tx.hash && (tx.stage > 1 || tx.error) ? el('a', { href: CHAINS[tx.from].explorer + tx.hash, target: '_blank', rel: 'noreferrer' }, 'Explorer') : '';
+    const link = explorerLink(tx);
     const done = tx.stage === 3;
     const row = el('li', {},
       el('div', { className: 'row' }, el('span', {}, tx.title), link),
       done ? el('div', { className: 'dim' }, `Received ${show(BigInt(tx.received), tx.output)} in ${tx.seconds} s`) : '',
       tx.error ? el('div', { className: 'bad' }, tx.error) : '',
-      !tx.error && tx.stage === 1 && Date.now() - tx.started > SLOW ? el('div', { className: 'warn' }, `Taking longer than usual, so it is being sent again. If it is not in a block within about 3 minutes it expires, and your ${tx.input ?? 'coins'} will not have moved.`) : '');
-    if (!done && !tx.error) {
-      row.append(el('ol', { className: 'stages' }, ...STAGES.map((name, i) =>
-        el('li', { className: i < tx.stage ? 'past' : i === tx.stage ? 'now' : '' }, i < tx.stage ? `${name} ✓` : name))));
-    }
+      isSlow(tx) ? el('div', { className: 'warn' }, `Taking longer than usual, so it is being sent again. If it is not in a block within about 3 minutes it expires, and your ${tx.input ?? 'coins'} will not have moved.`) : '');
+    if (!done && !tx.error) row.append(stages(tx));
     return row;
   }));
 }
