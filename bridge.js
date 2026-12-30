@@ -311,27 +311,36 @@ export async function land({ from, who, hash, signed, nonce, first }) {
     return heard;
   };
   const sent = send().then((heard) => {
-    // 1013: the node already has it from another one.
-    if (heard.length && heard.every(({ error }) => error && error.code !== 1013)) refusal = reason(heard[0].error);
+    // 1012 and 1013: the node has seen it before, so it may be waiting or already in a block.
+    if (heard.length && heard.every(({ error }) => error && error.code !== 1012 && error.code !== 1013)) refusal = reason(heard[0].error);
   });
   let sentAt = Date.now();
-  for (let number = first; ;) {
+  const last = first + LIFETIME + 5;
+  const checked = new Set();
+  for (;;) {
     let failure;
     try {
       const head = (await api.rpc.chain.getHeader()).number.toNumber();
-      if (number <= head) {
-        const blockHash = await api.rpc.chain.getBlockHash(number);
-        const index = (await api.rpc.chain.getBlock(blockHash)).block.extrinsics.findIndex((x) => x.hash.toHex() === hash);
+      // Walks back by parent to a block it has checked, as new blocks can still be replaced by others with the same number.
+      const walked = [];
+      let blockHash = (await api.rpc.chain.getBlockHash(Math.min(head, last))).toHex();
+      while (!checked.has(blockHash)) {
+        const { block } = await api.rpc.chain.getBlock(blockHash);
+        const index = block.extrinsics.findIndex((x) => x.hash.toHex() === hash);
         if (index >= 0) {
           const events = await (await api.at(blockHash)).query.system.events();
           failure = events.find(({ phase, event }) => phase.isApplyExtrinsic && phase.asApplyExtrinsic.eq(index) && event.section === 'system' && event.method === 'ExtrinsicFailed');
           if (!failure) return;
+          break;
         }
-        number++;
-      } else {
-        // Every block so far is checked. A refusal alone proves nothing: a node also refuses what is already in a block.
+        walked.push(blockHash);
+        if (block.header.number.toNumber() <= first) break;
+        blockHash = block.header.parentHash.toHex();
+      }
+      if (!failure) {
+        walked.forEach((each) => checked.add(each));
         await sent;
-        if (number > first + (refusal ? 5 : LIFETIME + 5)) {
+        if (head > (refusal ? first + 5 : last)) {
           const unused = (await api.query.system.account(who)).nonce.toNumber() <= nonce;
           failure = { unsent: unused, message: `${refusal ? `${name} refused the transaction (${refusal}).` : `The transaction expired before ${name} put it in a block (nodes last said: ${lastAnswer ?? 'nothing'}).`} ${unused ? 'Nothing was sent and your coins have not moved. You can try again.' : 'Check the explorer before you retry.'}` };
         } else {
