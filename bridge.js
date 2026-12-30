@@ -1,7 +1,7 @@
 import { ApiPromise, WsProvider } from '@polkadot/api';
 
 export const CHAINS = {
-  ah: { name: 'Asset Hub', para: 1000, urls: ['wss://polkadot-asset-hub-rpc.polkadot.io'], fee: { symbol: 'DOT', decimals: 10 }, explorer: 'https://assethub-polkadot.subscan.io/extrinsic/' },
+  ah: { name: 'Asset Hub', para: 1000, urls: ['wss://polkadot-asset-hub-rpc.polkadot.io', 'wss://asset-hub-polkadot-rpc.n.dwellir.com', 'wss://rpc-asset-hub-polkadot.luckyfriday.io'], fee: { symbol: 'DOT', decimals: 10 }, explorer: 'https://assethub-polkadot.subscan.io/extrinsic/' },
   hy: { name: 'Hydration', para: 2034, urls: ['wss://rpc.hydradx.cloud', 'wss://hydration-rpc.n.dwellir.com'], fee: { symbol: 'HDX', decimals: 12 }, explorer: 'https://hydration.subscan.io/extrinsic/' },
 };
 
@@ -31,9 +31,23 @@ export const ASSETS = {
   tBTC: { decimals: 18, small: 10n ** 12n, hydrationId: 1000765, location: erc20('0x18084fba666a33d37592fa2633fd49a74dd93a88') },
 };
 
+/** Tries every node of a chain at once and keeps the first that is ready: public nodes often stall without an error. */
 export async function connect() {
   const open = async (key) => {
-    CHAINS[key].api = await ApiPromise.create({ provider: new WsProvider(CHAINS[key].urls), noInitWarn: true });
+    const { api, name, urls } = CHAINS[key];
+    if (api) return;
+    // Each provider starts at its own node and falls back to the others if the connection drops later.
+    const providers = urls.map((url) => new WsProvider([url, ...urls.filter((other) => other !== url)]));
+    let used;
+    try {
+      const attempts = providers.map(async (provider) => [await ApiPromise.create({ provider, noInitWarn: true }), provider]);
+      const timeout = new Promise((_, reject) => setTimeout(reject, 25_000));
+      [CHAINS[key].api, used] = await Promise.race([Promise.any(attempts), timeout]);
+    } catch {
+      throw new Error(`${name} is not answering. Check your internet connection and try again.`);
+    } finally {
+      for (const provider of providers) if (provider !== used) provider.disconnect().catch(() => {});
+    }
   };
   await Promise.all([open('ah'), open('hy')]);
 }

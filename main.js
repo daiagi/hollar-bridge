@@ -1,3 +1,4 @@
+import { encodeAddress } from '@polkadot/util-crypto';
 import { ASSETS, CHAINS, balances, connect, quote, submit, waitForArrival } from './bridge.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -18,7 +19,7 @@ const inputOf = (s) => (s.isSwap ? 'HOLLAR' : s.coin);
 const STAGES = ['Approve in wallet', 'Into a block', 'Arrival'];
 
 let step = STEPS[0];
-let ready = false; // connected to both chains
+let connection = 'loading'; // to both chains: 'loading', 'slow', 'ready' or 'failed'
 let account; // { address, name, wallet, signer }
 let held; // { ah, hy }: symbol to balance
 let quoted = {}; // { q } or { error } or { loading }
@@ -50,7 +51,7 @@ function parse(text, symbol) {
 }
 
 // Asset Hub and Hydration both use the Polkadot address format; wallets often hand out the generic one.
-const polkadotAddress = (address) => CHAINS.ah.api.createType('AccountId32', address).toString();
+const polkadotAddress = (address) => encodeAddress(address, 0);
 const brief = (address) => `${address.slice(0, 6)}…${address.slice(-6)}`;
 
 const icon = (name) => el('img', { src: `/icons/${name}.${name === 'wstETH' ? 'png' : 'svg'}`, alt: '' });
@@ -173,7 +174,7 @@ async function track(tx) {
 // ---- Wallet
 
 async function refreshBalances() {
-  if (!account) return;
+  if (!account || connection !== 'ready') return;
   const { address } = account;
   try {
     const [ah, hy] = await Promise.all([balances('ah', address), balances('hy', address)]);
@@ -283,17 +284,19 @@ function nextAction() {
   const tx = pending();
   const input = inputOf(step);
   const wait = (label) => ({ label });
-  if (!ready) return wait('Connecting to the chains');
-  if (tx) return wait(['Approve in your wallet', 'Waiting for a block', `Waiting for ${tx.output} on ${CHAINS[tx.to].name}`][tx.stage]);
+  const busy = (label) => ({ label, busy: true });
+  if (tx) return busy(['Approve in your wallet', 'Waiting for a block', `Waiting for ${tx.output} on ${CHAINS[tx.to].name}`][tx.stage]);
   if (!account) return Object.keys(window.injectedWeb3 ?? {}).length ? { label: 'Connect wallet', run: chooseWallet } : wait('No wallet extension found');
-  if (!held) return failure ? { label: 'Try again', run: () => { failure = ''; render(); return refreshBalances(); } } : wait('Loading balances');
+  if (connection === 'failed') return { label: 'Try again', run: start };
+  if (!held) return failure ? { label: 'Try again', run: () => { failure = ''; render(); return refreshBalances(); } } : busy('Loading balances');
   if (!step.amount.trim()) return wait('Enter an amount');
   const amount = parse(step.amount, input);
   if (!amount) return wait('Enter a valid amount');
   if (amount > held[step.from][input]) return wait(`Not enough ${input}`);
-  if (loading) return wait('Checking');
+  const checking = step.isSwap ? 'Getting the price' : 'Checking the transfer';
+  if (loading) return busy(checking);
   if (error) return { label: 'Check again', run: () => requote(0) };
-  if (!q) return wait('Checking');
+  if (!q) return busy(checking);
   return { label: step.isSwap ? `Swap ${show(q.amount, q.input)} for ${q.output}` : `Send ${show(q.amount, q.input)} to ${CHAINS[q.to].name}`, run: send };
 }
 
@@ -329,7 +332,9 @@ function render() {
   $('#to-coin').replaceChildren(coinButton(coin, to, isSwap));
   $('#from-chain').textContent = `on ${CHAINS[from].name}`;
   for (const [id, chain, symbol] of [['#from-balance', from, input], ['#to-balance', to, coin]]) {
-    $(id).textContent = held ? `Balance ${short(held[chain][symbol], ASSETS[symbol].decimals)}` : '';
+    const loadingBalance = account && !held && !failure;
+    $(id).textContent = held ? `Balance ${short(held[chain][symbol], ASSETS[symbol].decimals)}` : loadingBalance ? 'Balance 0.0000' : '';
+    $(id).classList.toggle('skeleton', Boolean(loadingBalance));
     $(id).title = held ? exact(held[chain][symbol], symbol) : '';
   }
   $('#amount').disabled = $('#slippage').disabled = busy;
@@ -337,7 +342,8 @@ function render() {
   setValue($('#amount'), $('#amount').value);
 
   const receive = $('#receive');
-  receive.textContent = q ? short(q.expected, ASSETS[q.output].decimals) : loading ? '…' : '0';
+  receive.textContent = q ? short(q.expected, ASSETS[q.output].decimals) : loading ? '0.0000' : '0';
+  receive.classList.toggle('skeleton', Boolean(loading));
   receive.title = q ? exact(q.expected, q.output) : '';
   receive.classList.toggle('empty', !q);
   setValue(receive, receive.textContent);
@@ -370,10 +376,11 @@ function render() {
   }
 
   const message = $('#message');
-  message.textContent = failure || error || (q ? warnings(q) : '');
-  message.className = failure || error ? 'bad' : 'warn';
-  const { label, run } = nextAction();
-  Object.assign($('#go'), { textContent: label, disabled: !run, onclick: run });
+  const slow = connection === 'slow' && account ? 'The network is slow to answer. Still trying.' : '';
+  message.textContent = failure || error || slow || (q ? warnings(q) : '');
+  message.className = failure || error ? 'bad' : slow ? 'dim' : 'warn';
+  const { label, run, busy: working } = nextAction();
+  Object.assign($('#go'), { textContent: label, disabled: !run, onclick: run, className: working ? 'busy' : '' });
   renderActivity();
   renderBalances();
 }
@@ -409,15 +416,36 @@ function renderBalances() {
     ]));
 }
 
-render();
-try {
-  await connect();
-  ready = true;
+/** Reconnects the wallet used last time. */
+async function restoreWallet() {
   const saved = JSON.parse(localStorage.getItem('wallet') ?? 'null');
-  if (saved && window.injectedWeb3?.[saved.wallet]) useWallet(saved.wallet, saved.address);
+  if (saved && window.injectedWeb3?.[saved.wallet]) await useWallet(saved.wallet, saved.address);
+}
+
+async function start() {
+  connection = 'loading';
+  failure = '';
+  render();
+  const slow = setTimeout(() => {
+    connection = 'slow';
+    render();
+  }, 8000);
+  try {
+    await connect();
+    connection = 'ready';
+  } catch (error) {
+    connection = 'failed';
+    failure = error.message;
+  }
+  clearTimeout(slow);
+  render();
+  if (connection !== 'ready') return;
   const open = pending();
   if (open) track(open).then(() => requote(0));
-} catch (error) {
-  failure = `Could not connect: ${error.message}`;
+  await refreshBalances();
+  requote(0);
 }
-render();
+
+// The wallet does not need the chains, so neither waits for the other.
+restoreWallet();
+start();

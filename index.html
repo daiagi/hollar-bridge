@@ -89,6 +89,12 @@
   @keyframes pulse { 50% { opacity: .5; } }
   @media (prefers-reduced-motion: reduce) { #activity .stages .now { animation: none; } }
 
+  .skeleton { color: transparent !important; border-radius: 6px; background: var(--line); animation: pulse 1.4s ease-in-out infinite; }
+  output.skeleton { flex: none; width: 130px; opacity: 1; }
+  #go.busy::before { content: ''; display: inline-block; width: 16px; height: 16px; margin-right: 10px; vertical-align: -2px; border: 2px solid currentColor; border-top-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(1turn); } }
+  @media (prefers-reduced-motion: reduce) { .skeleton { animation: none; } #go.busy::before { animation-duration: 3s; } }
+
   dialog { width: min(400px, calc(100vw - 32px)); max-height: 80vh; padding: 16px 8px 8px; border: 0; border-radius: 20px; background: var(--card); color: var(--text); box-shadow: 0 16px 60px #0006; }
   dialog::backdrop { background: #0007; }
   dialog h2 { padding: 0 12px; }
@@ -140,7 +146,7 @@
     <label class="dim"><input id="small" type="checkbox"> Show small and empty balances</label>
   </details>
   <footer class="dim">
-    <p>Independent and open source. Swaps run on Hydration, and you approve every transaction in your own wallet.</p>
+    <p>Independent and open source. Swaps run on Hydration.</p>
     <p><a href="https://github.com/daiagi/hollar-bridge" target="_blank" rel="noreferrer">Source code</a> · <a href="https://app.hydration.net" target="_blank" rel="noreferrer">Hydration app</a></p>
   </footer>
 </main>
