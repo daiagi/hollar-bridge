@@ -1,5 +1,5 @@
 import { encodeAddress } from '@polkadot/util-crypto';
-import { ASSETS, CHAINS, balances, connect, quote, submit, waitForArrival } from './bridge.js';
+import { ASSETS, CHAINS, balances, open, quote, submit, waitForArrival } from './bridge.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const el = (tag, props, ...children) => {
@@ -19,9 +19,9 @@ const inputOf = (s) => (s.isSwap ? 'HOLLAR' : s.coin);
 const STAGES = ['Approve in wallet', 'Into a block', 'Arrival'];
 
 let step = STEPS[0];
-let connection = 'loading'; // to both chains: 'loading', 'slow', 'ready' or 'failed'
 let account; // { address, name, wallet, signer }
-let held; // { ah, hy }: symbol to balance
+let held = {}; // { ah, hy }: symbol to balance, each missing until loaded
+let offline = {}; // { ah, hy }: why the last balance request failed
 let quoted = {}; // { q } or { error } or { loading }
 let failure = ''; // why the last transaction or wallet request failed
 let approving; // the transaction waiting for the wallet; not saved, because nothing was sent yet
@@ -90,7 +90,7 @@ function requote(delay = 500) {
   const input = inputOf(step);
   const amount = parse(step.amount, input);
   quoted = {};
-  if (account && held && amount && amount <= held[step.from][input] && !pending()) {
+  if (account && amount && amount <= held[step.from]?.[input] && !pending()) {
     quoted = { loading: true };
     quoteTimer = setTimeout(() => runQuote(version, amount), delay);
   }
@@ -173,19 +173,21 @@ async function track(tx) {
 
 // ---- Wallet
 
+/** Loads both chains side by side and shows each as soon as it is in. */
 async function refreshBalances() {
-  if (!account || connection !== 'ready') return;
+  if (!account) return;
   const { address } = account;
-  try {
-    const [ah, hy] = await Promise.all([balances('ah', address), balances('hy', address)]);
+  await Promise.all(Object.keys(CHAINS).map(async (chain) => {
+    const [found, error] = await balances(chain, address).then((value) => [value], (reason) => [undefined, reason.message]);
     if (address !== account?.address) return;
-    held = { ah, hy };
+    const first = found && !held[chain];
+    offline[chain] = error;
+    if (found) held[chain] = found;
     const back = STEPS[2];
-    if (hy[back.coin] < ASSETS[back.coin].small) back.coin = back.choices.find((symbol) => hy[symbol] >= ASSETS[symbol].small) ?? back.coin;
-  } catch (error) {
-    failure = `Could not load balances: ${error.message}`;
-  }
-  render();
+    if (first && chain === 'hy' && found[back.coin] < ASSETS[back.coin].small) back.coin = back.choices.find((symbol) => found[symbol] >= ASSETS[symbol].small) ?? back.coin;
+    if (first && chain === step.from) requote(0);
+    else render();
+  }));
 }
 
 async function useWallet(wallet, preferred) {
@@ -199,10 +201,10 @@ async function useWallet(wallet, preferred) {
     if (!chosen) return;
     account = { address: chosen.address, name: chosen.name ?? 'Account', wallet, signer };
     localStorage.setItem('wallet', JSON.stringify({ wallet, address: chosen.address }));
-    held = undefined;
+    held = {};
+    offline = {};
     requote();
     await refreshBalances();
-    requote(0);
   } catch (error) {
     failure = error.message;
     render();
@@ -224,7 +226,8 @@ $('#account').onclick = async () => {
   if (action === 'account') await useWallet(account.wallet);
   if (action === 'wallet') await chooseWallet();
   if (action === 'disconnect') {
-    account = held = undefined;
+    account = undefined;
+    held = {};
     localStorage.removeItem('wallet');
     requote();
   }
@@ -256,9 +259,9 @@ $('#max').onclick = () => {
 
 async function chooseCoin() {
   // A transfer offers only the coins that are there to send.
-  const options = step.choices.filter((symbol) => step.isSwap || held?.[step.from][symbol] >= ASSETS[symbol].small);
+  const options = step.choices.filter((symbol) => step.isSwap || held[step.from]?.[symbol] >= ASSETS[symbol].small);
   const symbol = await pick(step.isSwap ? 'Receive' : 'Send', options.map((value) => ({
-    value, label: value, image: logo(value, step.from), note: held ? short(held[step.from][value], ASSETS[value].decimals) : '',
+    value, label: value, image: logo(value, step.from), note: held[step.from] ? short(held[step.from][value], ASSETS[value].decimals) : '',
   })));
   if (!symbol || symbol === step.coin) return;
   step.coin = symbol;
@@ -287,11 +290,10 @@ function nextAction() {
   const busy = (label) => ({ label, busy: true });
   if (tx) return busy(['Approve in your wallet', 'Waiting for a block', `Waiting for ${tx.output} on ${CHAINS[tx.to].name}`][tx.stage]);
   if (!account) return Object.keys(window.injectedWeb3 ?? {}).length ? { label: 'Connect wallet', run: chooseWallet } : wait('No wallet extension found');
-  if (connection === 'failed') return { label: 'Try again', run: start };
-  if (!held) return failure ? { label: 'Try again', run: () => { failure = ''; render(); return refreshBalances(); } } : busy('Loading balances');
   if (!step.amount.trim()) return wait('Enter an amount');
   const amount = parse(step.amount, input);
   if (!amount) return wait('Enter a valid amount');
+  if (!held[step.from]) return busy('Loading your balance');
   if (amount > held[step.from][input]) return wait(`Not enough ${input}`);
   const checking = step.isSwap ? 'Getting the price' : 'Checking the transfer';
   if (loading) return busy(checking);
@@ -332,13 +334,14 @@ function render() {
   $('#to-coin').replaceChildren(coinButton(coin, to, isSwap));
   $('#from-chain').textContent = `on ${CHAINS[from].name}`;
   for (const [id, chain, symbol] of [['#from-balance', from, input], ['#to-balance', to, coin]]) {
-    const loadingBalance = account && !held && !failure;
-    $(id).textContent = held ? `Balance ${short(held[chain][symbol], ASSETS[symbol].decimals)}` : loadingBalance ? 'Balance 0.0000' : '';
+    const balance = held[chain]?.[symbol];
+    const loadingBalance = account && !held[chain];
+    $(id).textContent = held[chain] ? `Balance ${short(balance, ASSETS[symbol].decimals)}` : loadingBalance ? 'Balance 0.0000' : '';
+    $(id).title = held[chain] ? exact(balance, symbol) : '';
     $(id).classList.toggle('skeleton', Boolean(loadingBalance));
-    $(id).title = held ? exact(held[chain][symbol], symbol) : '';
   }
   $('#amount').disabled = $('#slippage').disabled = busy;
-  $('#max').disabled = busy || !held;
+  $('#max').disabled = busy || !held[from];
   setValue($('#amount'), $('#amount').value);
 
   const receive = $('#receive');
@@ -376,9 +379,10 @@ function render() {
   }
 
   const message = $('#message');
-  const slow = connection === 'slow' && account ? 'The network is slow to answer. Still trying.' : '';
-  message.textContent = failure || error || slow || (q ? warnings(q) : '');
-  message.className = failure || error ? 'bad' : slow ? 'dim' : 'warn';
+  // Balances are retried until they are in, so this needs no button.
+  const unreachable = [offline.ah, offline.hy].filter(Boolean).map((reason) => `${reason} Retrying.`).join(' ');
+  message.textContent = failure || error || unreachable || (q ? warnings(q) : '');
+  message.className = failure || error ? 'bad' : 'warn';
   const { label, run, busy: working } = nextAction();
   Object.assign($('#go'), { textContent: label, disabled: !run, onclick: run, className: working ? 'busy' : '' });
   renderActivity();
@@ -404,8 +408,8 @@ function renderActivity() {
 }
 
 function renderBalances() {
-  $('#balances').hidden = !held;
-  if (!held) return;
+  $('#balances').hidden = !held.ah || !held.hy;
+  if ($('#balances').hidden) return;
   const all = $('#small').checked;
   fillTable($('#balances tbody'), Object.entries(ASSETS)
     .filter(([symbol, { small }]) => all || held.ah[symbol] >= small || held.hy[symbol] >= small)
@@ -422,33 +426,25 @@ async function restoreWallet() {
   if (saved && window.injectedWeb3?.[saved.wallet]) await useWallet(saved.wallet, saved.address);
 }
 
-async function start() {
-  connection = 'loading';
-  failure = '';
-  render();
-  const slow = setTimeout(() => {
-    connection = 'slow';
-    render();
-  }, 8000);
-  try {
-    await connect();
-    connection = 'ready';
-  } catch (error) {
-    connection = 'failed';
-    failure = error.message;
+/** Refreshes balances every 20 seconds while the page is visible, or every 3 while a chain cannot be reached. */
+async function keepFresh() {
+  for (let seconds = 3; ; seconds += 3) {
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    if (!document.hidden && (offline.ah || offline.hy || seconds >= 20)) {
+      await refreshBalances();
+      seconds = 0;
+    }
   }
-  clearTimeout(slow);
-  render();
-  if (connection !== 'ready') return;
-  const open = pending();
-  if (open) track(open).then(() => requote(0));
-  await refreshBalances();
-  requote(0);
 }
 
 // Counts a visit. An image instead of GoatCounter's script, so no outside code runs on this page.
 if (location.protocol === 'https:') new Image().src = `https://baruchf.goatcounter.com/count?p=/hollar-bridge&rnd=${Date.now()}`;
 
-// The wallet does not need the chains, so neither waits for the other.
-restoreWallet();
-start();
+render();
+const unfinished = pending();
+if (unfinished) track(unfinished).then(() => requote(0));
+keepFresh();
+// Balances first. A locked wallet can keep us waiting, so not for long.
+await Promise.race([restoreWallet(), new Promise((resolve) => setTimeout(resolve, 2000))]);
+// Prepares for the first quote. If this fails, the quote tries again.
+for (const chain of ['hy', 'ah']) await open(chain).catch(() => {});
