@@ -1,7 +1,10 @@
 import { ApiPromise, WsProvider } from '@polkadot/api';
 
 export const CHAINS = {
-  ah: { name: 'Asset Hub', para: 1000, urls: ['wss://polkadot-asset-hub-rpc.polkadot.io', 'wss://asset-hub-polkadot-rpc.n.dwellir.com', 'wss://rpc-asset-hub-polkadot.luckyfriday.io'], fee: { symbol: 'DOT', decimals: 10 }, explorer: 'https://assethub-polkadot.subscan.io/extrinsic/' },
+  ah: { name: 'Asset Hub', para: 1000, urls: [
+    'wss://polkadot-asset-hub-rpc.polkadot.io', 'wss://rpc-asset-hub-polkadot.stakeworld.io', 'wss://rpc-asset-hub-polkadot.luckyfriday.io', 'wss://asset-hub-polkadot.gatotech.network',
+    'wss://rpc-asset-hub-polkadot.helixstreet.io', 'wss://asset-hub-polkadot-rpc.n.dwellir.com', 'wss://statemint.api.onfinality.io/public-ws',
+  ], fee: { symbol: 'DOT', decimals: 10 }, explorer: 'https://assethub-polkadot.subscan.io/extrinsic/' },
   hy: { name: 'Hydration', para: 2034, urls: ['wss://rpc.hydradx.cloud', 'wss://hydration-rpc.n.dwellir.com'], fee: { symbol: 'HDX', decimals: 12 }, explorer: 'https://hydration.subscan.io/extrinsic/' },
 };
 
@@ -31,26 +34,45 @@ export const ASSETS = {
   tBTC: { decimals: 18, small: 10n ** 12n, hydrationId: 1000765, location: erc20('0x18084fba666a33d37592fa2633fd49a74dd93a88') },
 };
 
-/** Tries every node of a chain at once and keeps the first that is ready: public nodes often stall without an error. */
-export async function connect() {
-  const open = async (key) => {
-    const { api, name, urls } = CHAINS[key];
-    if (api) return;
-    // Each provider starts at its own node and falls back to the others if the connection drops later.
-    const providers = urls.map((url) => new WsProvider([url, ...urls.filter((other) => other !== url)]));
-    let used;
-    try {
-      const attempts = providers.map(async (provider) => [await ApiPromise.create({ provider, noInitWarn: true }), provider]);
-      const timeout = new Promise((_, reject) => setTimeout(reject, 25_000));
-      [CHAINS[key].api, used] = await Promise.race([Promise.any(attempts), timeout]);
-    } catch {
-      throw new Error(`${name} is not answering. Check your internet connection and try again.`);
-    } finally {
-      for (const provider of providers) if (provider !== used) provider.disconnect().catch(() => {});
+const within = (ms, promise) => Promise.race([promise, new Promise((_, reject) => setTimeout(reject, ms, new Error('Timed out')))]);
+
+// Metadata is over 1 MB per chain and changes only with a runtime upgrade. The API uses a saved
+// copy only if it matches the chain's current version.
+const metadataUrl = (key) => `/metadata/${key}`;
+const loadMetadata = async (key) => (await (await caches.open('metadata')).match(metadataUrl(key)))?.json();
+const saveMetadata = async (key, api) => (await caches.open('metadata')).put(metadataUrl(key),
+  Response.json({ [`${api.genesisHash.toHex()}-${api.runtimeVersion.specVersion}`]: api.runtimeMetadata.toHex() }));
+
+/**
+ * Public nodes often stall without an error. So ask all of them for something tiny, load the chain
+ * from the first that answers, and move on to the next one if that stalls.
+ */
+async function open(key) {
+  const chain = CHAINS[key];
+  if (chain.api) return;
+  const { name, urls } = chain;
+  const metadata = await loadMetadata(key).catch(() => undefined);
+  // Each provider starts at its own node and falls back to the others if the connection drops later.
+  const providers = urls.map((url) => new WsProvider([url, ...urls.filter((other) => other !== url)]));
+  const answers = new Map(providers.map((provider) =>
+    [provider, provider.isReady.then(() => provider.send('chain_getHeader', [])).then(() => provider)]));
+  let used;
+  try {
+    while (!used) {
+      const provider = await within(30_000, Promise.any(answers.values()));
+      answers.delete(provider);
+      chain.api = await within(15_000, ApiPromise.create({ provider, metadata, noInitWarn: true })).catch(() => undefined);
+      if (chain.api) used = provider;
     }
-  };
-  await Promise.all([open('ah'), open('hy')]);
+  } catch {
+    throw new Error(`None of the ${urls.length} public ${name} nodes answered in time. Try again in a moment.`);
+  } finally {
+    for (const provider of providers) if (provider !== used) provider.disconnect().catch(() => {});
+  }
+  saveMetadata(key, chain.api).catch(() => {});
 }
+
+export const connect = () => Promise.all([open('ah'), open('hy')]);
 
 export async function balances(chain, who) {
   const { api } = CHAINS[chain];
