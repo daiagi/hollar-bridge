@@ -285,7 +285,13 @@ export async function sign(q, signer) {
   const effects = await dryRun(q.from, q.call, q.who);
   if (q.from !== q.to) await dryRunArrival(q.from, q.to, effects, q.who);
   const before = (await balances(q.to, q.who))[q.output];
-  const signed = await q.call.signAsync(q.who, { signer, era: LIFETIME });
+  // A signature is tied to one block. The newest blocks can still be replaced, which would make the signature invalid.
+  const blockHash = await api.rpc.chain.getFinalizedHead();
+  const current = (await api.rpc.chain.getHeader(blockHash)).number.toNumber();
+  const era = api.createType('ExtrinsicEra', { current, period: LIFETIME });
+  const blockNumber = api.createType('BlockNumber', current).toHex(); // the library leaves this at 0 here
+  const signPayload = (payload) => signer.signPayload({ ...payload, blockNumber });
+  const signed = await q.call.signAsync(q.who, { signer: { signPayload }, era, blockHash });
   const first = (await api.rpc.chain.getHeader()).number.toNumber();
   return { before: before.toString(), hash: signed.hash.toHex(), signed: signed.toHex(), nonce: signed.nonce.toNumber(), first };
 }
@@ -327,7 +333,7 @@ export async function land({ from, who, hash, signed, nonce, first }) {
         await sent;
         if (number > first + (refusal ? 5 : LIFETIME + 5)) {
           const unused = (await api.query.system.account(who)).nonce.toNumber() <= nonce;
-          failure = { message: `${refusal ? `${name} refused the transaction (${refusal}).` : `The transaction expired before ${name} put it in a block (nodes last said: ${lastAnswer ?? 'nothing'}).`} ${unused ? 'Nothing was sent and your coins have not moved. You can try again.' : 'Check the explorer before you retry.'}` };
+          failure = { unsent: unused, message: `${refusal ? `${name} refused the transaction (${refusal}).` : `The transaction expired before ${name} put it in a block (nodes last said: ${lastAnswer ?? 'nothing'}).`} ${unused ? 'Nothing was sent and your coins have not moved. You can try again.' : 'Check the explorer before you retry.'}` };
         } else {
           if (!refusal && Date.now() - sentAt > 6000) {
             sentAt = Date.now();
@@ -339,7 +345,7 @@ export async function land({ from, who, hash, signed, nonce, first }) {
     } catch {
       await sleep(2000); // A node that is slow or behind says nothing about the transaction.
     }
-    if (failure) throw new Error(failure.message ?? `Failed on ${name}: ${explain(api, failure.event.data[0])}`);
+    if (failure) throw Object.assign(new Error(failure.message ?? `Failed on ${name}: ${explain(api, failure.event.data[0])}`), { unsent: failure.unsent });
   }
 }
 

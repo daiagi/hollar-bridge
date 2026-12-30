@@ -175,6 +175,7 @@ async function track(tx) {
     else tx.error = `No ${tx.output} seen on ${CHAINS[tx.to].name} within 5 minutes. Check the explorer before you retry.`;
   } catch (error) {
     tx.error = error.message;
+    if (error.unsent) delete tx.hash;
   }
   delete tx.signed;
   save();
@@ -403,7 +404,7 @@ function renderActivity() {
   const rows = [...(approving ? [approving] : []), ...activity].slice(0, 6);
   $('#activity').hidden = !rows.length;
   $('#activity ul').replaceChildren(...rows.map((tx) => {
-    const link = tx.hash ? el('a', { href: CHAINS[tx.from].explorer + tx.hash, target: '_blank', rel: 'noreferrer' }, 'Explorer') : '';
+    const link = tx.hash && (tx.stage > 1 || tx.error) ? el('a', { href: CHAINS[tx.from].explorer + tx.hash, target: '_blank', rel: 'noreferrer' }, 'Explorer') : '';
     const done = tx.stage === 3;
     const row = el('li', {},
       el('div', { className: 'row' }, el('span', {}, tx.title), link),
