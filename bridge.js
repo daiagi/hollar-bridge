@@ -298,10 +298,13 @@ export async function sign(q, signer) {
 export async function land({ from, who, hash, signed, nonce, first }) {
   await open(from);
   const { api, name, urls } = CHAINS[from];
-  const send = () => Promise.all(urls.map((url) => ask(url, 'author_submitExtrinsic', [signed], 10_000).catch(() => undefined)));
-  let refusal;
-  const sent = send().then((answers) => {
-    const heard = answers.filter(Boolean);
+  let refusal, lastAnswer;
+  const send = async () => {
+    const heard = (await Promise.all(urls.map((url) => ask(url, 'author_submitExtrinsic', [signed], 10_000).catch(() => undefined)))).filter(Boolean);
+    lastAnswer = heard.map(({ error }) => (error ? `${error.code} ${reason(error)}` : 'accepted')).join('; ') || lastAnswer;
+    return heard;
+  };
+  const sent = send().then((heard) => {
     // 1013: the node already has it from another one.
     if (heard.length && heard.every(({ error }) => error && error.code !== 1013)) refusal = reason(heard[0].error);
   });
@@ -324,7 +327,7 @@ export async function land({ from, who, hash, signed, nonce, first }) {
         await sent;
         if (number > first + (refusal ? 5 : LIFETIME + 5)) {
           const unused = (await api.query.system.account(who)).nonce.toNumber() <= nonce;
-          failure = { message: `${refusal ? `${name} refused the transaction (${refusal}).` : `The transaction expired before ${name} put it in a block.`} ${unused ? 'Nothing was sent and your coins have not moved. You can try again.' : 'Check the explorer before you retry.'}` };
+          failure = { message: `${refusal ? `${name} refused the transaction (${refusal}).` : `The transaction expired before ${name} put it in a block (nodes last said: ${lastAnswer ?? 'nothing'}).`} ${unused ? 'Nothing was sent and your coins have not moved. You can try again.' : 'Check the explorer before you retry.'}` };
         } else {
           if (!refusal && Date.now() - sentAt > 6000) {
             sentAt = Date.now();
