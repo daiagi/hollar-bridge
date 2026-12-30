@@ -47,6 +47,20 @@ export const ASSETS = {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** One JSON-RPC call to one node. Resolves to its answer, which can be an `error` from the chain. */
+async function ask(url, method, params, ms, stop) {
+  const timeout = AbortSignal.timeout(ms);
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: 1, jsonrpc: '2.0', method, params }),
+    signal: stop ? AbortSignal.any([stop, timeout]) : timeout,
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}
+const reason = ({ message, data }) => (data ? `${message}: ${data}` : message);
+
 /**
  * One JSON-RPC call over plain HTTP. The next node is asked as well when one fails or has not
  * answered soon, and the first answer wins. No WebSockets: browsers cap those across all tabs and
@@ -56,30 +70,23 @@ async function request(key, method, params) {
   const { urls, name } = CHAINS[key];
   const large = /metadata/i.test(`${method} ${params[0]}`);
   const done = new AbortController();
-  const ask = async (url) => {
+  const attempt = async (url) => {
     done.signal.throwIfAborted();
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: 1, jsonrpc: '2.0', method, params }),
-      signal: AbortSignal.any([done.signal, AbortSignal.timeout(large ? 30_000 : 10_000)]),
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const answer = await response.json();
+    const answer = await ask(url, method, params, large ? 30_000 : 10_000, done.signal);
     done.abort();
     urls.sort((a, b) => (b === url) - (a === url)); // ask this node first from now on
     return answer;
   };
   let turn = Promise.resolve();
   const attempts = [...urls].map((url) => {
-    const attempt = turn.then(() => ask(url));
-    turn = turn.then(() => Promise.race([attempt.catch(() => {}), sleep(large ? 5000 : 1500)]));
-    return attempt;
+    const answer = turn.then(() => attempt(url));
+    turn = turn.then(() => Promise.race([answer.catch(() => {}), sleep(large ? 5000 : 1500)]));
+    return answer;
   });
   const { result, error } = await Promise.any(attempts).catch(() => {
     throw new Error(`${name} cannot be reached right now.`);
   });
-  if (error) throw Object.assign(new Error(`${error.message}${error.data ? `: ${error.data}` : ''}`), { code: error.code });
+  if (error) throw new Error(reason(error));
   return result;
 }
 
@@ -267,51 +274,70 @@ export async function quote({ from, to, input, output, amount, slippagePct, who 
   return { from, to, input, output, amount, who, call, expected, swap, fee: feeAmount, feeAsset: paysNative ? null : feeAsset.toString() };
 }
 
-/** Waits until the transaction is in one of the `count` blocks from `first`. Throws if it failed there, returns false if it is in none. */
-async function included(chain, hash, first, count) {
-  const { api, name } = CHAINS[chain];
-  for (let number = first; number < first + count;) {
-    let failure;
-    try {
-      const head = (await api.rpc.chain.getHeader()).number.toNumber();
-      if (number > head) {
-        await sleep(2000);
-        continue;
-      }
-      const blockHash = await api.rpc.chain.getBlockHash(number);
-      const index = (await api.rpc.chain.getBlock(blockHash)).block.extrinsics.findIndex((x) => x.hash.toHex() === hash);
-      if (index >= 0) {
-        const events = await (await api.at(blockHash)).query.system.events();
-        failure = events.find(({ phase, event }) => phase.isApplyExtrinsic && phase.asApplyExtrinsic.eq(index) && event.section === 'system' && event.method === 'ExtrinsicFailed');
-        if (!failure) return true;
-      }
-      number++;
-    } catch {
-      await sleep(2000); // A node that is slow or behind says nothing about the transaction.
-    }
-    if (failure) throw new Error(`Failed on ${name}: ${explain(api, failure.event.data[0])}`);
-  }
-  return false;
-}
+const LIFETIME = 64; // blocks in which a signed transaction is valid
 
 /**
- * Repeats the dry run, then signs and submits a quote. Resolves once it is in a block.
- * `onSubmitted` gets what `waitForArrival` needs, so a reloaded page can keep watching.
+ * Repeats the dry run, then asks the wallet to sign a quote. Nothing is sent yet. The result is all
+ * that `land` and `waitForArrival` need, so a reloaded page can carry on.
  */
-export async function submit(q, signer, onSubmitted) {
-  const { api, name } = CHAINS[q.from];
+export async function sign(q, signer) {
+  const { api } = CHAINS[q.from];
   const effects = await dryRun(q.from, q.call, q.who);
   if (q.from !== q.to) await dryRunArrival(q.from, q.to, effects, q.who);
   const before = (await balances(q.to, q.who))[q.output];
-  const signed = await q.call.signAsync(q.who, { signer });
+  const signed = await q.call.signAsync(q.who, { signer, era: LIFETIME });
   const first = (await api.rpc.chain.getHeader()).number.toNumber();
-  const hash = signed.hash.toHex();
-  onSubmitted({ before, hash });
-  // A refusal can also mean that another node already passed the transaction on, and no answer
-  // does not mean it was not sent. So only the blocks decide. It expires after 64 of them.
-  const refusal = await request(q.from, 'author_submitExtrinsic', [signed.toHex()]).then(() => undefined, (error) => error);
-  if (await included(q.from, hash, first, refusal?.code ? 5 : 70)) return;
-  throw new Error(refusal?.code ? `${name} refused the transaction. ${refusal.message}` : `Not seen in a block on ${name}. Check the explorer before you retry.`);
+  return { before: before.toString(), hash: signed.hash.toHex(), signed: signed.toHex(), nonce: signed.nonce.toNumber(), first };
+}
+
+/**
+ * Sends a signed transaction to every node, again and again until it is in a block: a single node
+ * can accept a transaction and still lose it. Repeating is safe, because a nonce works only once.
+ * Throws if the transaction failed, was refused or expired.
+ */
+export async function land({ from, who, hash, signed, nonce, first }) {
+  await open(from);
+  const { api, name, urls } = CHAINS[from];
+  const send = () => Promise.all(urls.map((url) => ask(url, 'author_submitExtrinsic', [signed], 10_000).catch(() => undefined)));
+  let refusal;
+  const sent = send().then((answers) => {
+    const heard = answers.filter(Boolean);
+    // 1013: the node already has it from another one.
+    if (heard.length && heard.every(({ error }) => error && error.code !== 1013)) refusal = reason(heard[0].error);
+  });
+  let sentAt = Date.now();
+  for (let number = first; ;) {
+    let failure;
+    try {
+      const head = (await api.rpc.chain.getHeader()).number.toNumber();
+      if (number <= head) {
+        const blockHash = await api.rpc.chain.getBlockHash(number);
+        const index = (await api.rpc.chain.getBlock(blockHash)).block.extrinsics.findIndex((x) => x.hash.toHex() === hash);
+        if (index >= 0) {
+          const events = await (await api.at(blockHash)).query.system.events();
+          failure = events.find(({ phase, event }) => phase.isApplyExtrinsic && phase.asApplyExtrinsic.eq(index) && event.section === 'system' && event.method === 'ExtrinsicFailed');
+          if (!failure) return;
+        }
+        number++;
+      } else {
+        // Every block so far is checked. A refusal alone proves nothing: a node also refuses what is already in a block.
+        await sent;
+        if (number > first + (refusal ? 5 : LIFETIME + 5)) {
+          const unused = (await api.query.system.account(who)).nonce.toNumber() <= nonce;
+          failure = { message: `${refusal ? `${name} refused the transaction (${refusal}).` : `The transaction expired before ${name} put it in a block.`} ${unused ? 'Nothing was sent and your coins have not moved. You can try again.' : 'Check the explorer before you retry.'}` };
+        } else {
+          if (!refusal && Date.now() - sentAt > 6000) {
+            sentAt = Date.now();
+            send();
+          }
+          await sleep(1000);
+        }
+      }
+    } catch {
+      await sleep(2000); // A node that is slow or behind says nothing about the transaction.
+    }
+    if (failure) throw new Error(failure.message ?? `Failed on ${name}: ${explain(api, failure.event.data[0])}`);
+  }
 }
 
 /** Watches the destination balance until 5 minutes after `started`. Returns the amount received, if any. */

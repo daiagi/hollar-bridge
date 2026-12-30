@@ -1,5 +1,5 @@
 import { encodeAddress } from '@polkadot/util-crypto';
-import { ASSETS, CHAINS, balances, open, quote, submit, waitForArrival } from './bridge.js';
+import { ASSETS, CHAINS, balances, land, open, quote, sign, waitForArrival } from './bridge.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const el = (tag, props, ...children) => {
@@ -127,32 +127,28 @@ async function send() {
   quoteVersion++;
   clearTimeout(quoteTimer);
   const title = sent.isSwap ? `Swap ${show(q.amount, q.input)} for ${q.output}` : `Send ${show(q.amount, q.input)} to ${CHAINS[q.to].name}`;
-  let tx = { title, from: q.from, to: q.to, output: q.output, who: q.who, expected: q.expected.toString(), stage: 0 };
+  const tx = { title, from: q.from, to: q.to, input: q.input, output: q.output, who: q.who, expected: q.expected.toString(), stage: 0 };
   approving = tx;
   render();
   try {
-    await submit(q, account.signer, ({ before, hash }) => {
-      approving = undefined;
-      Object.assign(tx, { before: before.toString(), hash, started: Date.now(), stage: 1 });
-      activity = [tx, ...activity].slice(0, 20);
-      save();
-      render();
-    });
-    tx.stage = 2;
+    Object.assign(tx, await sign(q, account.signer), { started: Date.now(), stage: 1 });
+    activity = [tx, ...activity].slice(0, 20);
     save();
-    render();
   } catch (error) {
-    approving = undefined;
-    if (tx.hash) tx.error = error.message;
-    else failure = error.message;
-    save();
+    failure = error.message;
+  }
+  approving = undefined;
+  if (failure) {
     await refreshBalances();
     requote(0);
     return;
   }
-  sent.amount = '';
-  sent.done = true;
+  render();
   await track(tx);
+  if (tx.stage > 1) {
+    sent.amount = '';
+    sent.done = true;
+  }
   const next = STEPS[STEPS.indexOf(sent) + 1];
   if (tx.received && next && step === sent) {
     if (!next.isSwap) next.coin = tx.output;
@@ -162,11 +158,25 @@ async function send() {
   } else requote(0);
 }
 
-/** Follows a submitted transaction to its arrival, also after a page reload. */
+const SLOW = 20_000;
+
+/** Follows a signed transaction into a block and to its arrival, also after a page reload. */
 async function track(tx) {
-  const received = await waitForArrival({ ...tx, before: BigInt(tx.before), expected: BigInt(tx.expected) });
-  if (received) Object.assign(tx, { stage: 3, received: received.toString(), seconds: Math.round((Date.now() - tx.started) / 1000) });
-  else tx.error = `No ${tx.output} seen on ${CHAINS[tx.to].name} within 5 minutes. Check the explorer before you retry.`;
+  try {
+    if (tx.stage === 1 && tx.signed) {
+      setTimeout(render, SLOW + 100);
+      await land(tx);
+      tx.stage = 2;
+      save();
+      render();
+    }
+    const received = await waitForArrival({ ...tx, before: BigInt(tx.before), expected: BigInt(tx.expected), started: Date.now() });
+    if (received) Object.assign(tx, { stage: 3, received: received.toString(), seconds: Math.round((Date.now() - tx.started) / 1000) });
+    else tx.error = `No ${tx.output} seen on ${CHAINS[tx.to].name} within 5 minutes. Check the explorer before you retry.`;
+  } catch (error) {
+    tx.error = error.message;
+  }
+  delete tx.signed;
   save();
   await refreshBalances();
 }
@@ -398,7 +408,8 @@ function renderActivity() {
     const row = el('li', {},
       el('div', { className: 'row' }, el('span', {}, tx.title), link),
       done ? el('div', { className: 'dim' }, `Received ${show(BigInt(tx.received), tx.output)} in ${tx.seconds} s`) : '',
-      tx.error ? el('div', { className: 'bad' }, tx.error) : '');
+      tx.error ? el('div', { className: 'bad' }, tx.error) : '',
+      !tx.error && tx.stage === 1 && Date.now() - tx.started > SLOW ? el('div', { className: 'warn' }, `Taking longer than usual, so it is being sent again. If it is not in a block within about 3 minutes it expires, and your ${tx.input ?? 'coins'} will not have moved.`) : '');
     if (!done && !tx.error) {
       row.append(el('ol', { className: 'stages' }, ...STAGES.map((name, i) =>
         el('li', { className: i < tx.stage ? 'past' : i === tx.stage ? 'now' : '' }, i < tx.stage ? `${name} ✓` : name))));
