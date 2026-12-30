@@ -446,6 +446,9 @@ async function start() {
   requote(0);
 }
 
+// Counts a visit. An image instead of GoatCounter's script, so no outside code runs on this page.
+if (location.protocol === 'https:') new Image().src = `https://baruchf.goatcounter.com/count?p=/hollar-bridge&rnd=${Date.now()}`;
+
 // The wallet does not need the chains, so neither waits for the other.
 restoreWallet();
 start();

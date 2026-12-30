@@ -17,6 +17,7 @@ Each step is a separate transaction that you approve in your own wallet.
 ## Safety
 
 - There is no backend. The page talks directly to public RPC nodes of the two chains.
+- The hosted page counts visits with [GoatCounter](https://www.goatcounter.com). It loads one image, runs no outside script, and sends no address or amount.
 - It never sees your seed phrase or keys. Signing happens in your wallet extension.
 - Funds always go to the account that signs. There is no recipient field and no added fee.
 - Every transaction is dry-run on the live chain before you can sign it, and again just before signing. Transfers are also dry-run on the destination chain.
